@@ -123,6 +123,27 @@ def adarms_norm_ttnn(
     return normed, gate
 
 
+def adarms_norm_precomputed(
+    x: ttnn.Tensor,
+    scale: ttnn.Tensor,
+    shift: ttnn.Tensor,
+    eps: float,
+) -> ttnn.Tensor:
+    """
+    Apply adaRMS when (scale, shift, gate) have been precomputed from cond via the
+    dense projection outside the critical path. `scale` already has +1 baked into
+    the bias (same as in adarms_norm_ttnn), so this reduces to rms_norm with
+    runtime weight/bias.
+    """
+    return ttnn.rms_norm(
+        x,
+        weight=scale,
+        bias=shift,
+        epsilon=eps,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+
 def gated_residual_ttnn(
     x: ttnn.Tensor,
     y: ttnn.Tensor,
@@ -763,6 +784,7 @@ class GemmaBlockTTNN:
         past_key_value: Optional[Tuple[ttnn.Tensor, ttnn.Tensor]] = None,
         use_cache: bool = False,
         adarms_cond: Optional[ttnn.Tensor] = None,
+        precomputed_mod: Optional[Tuple] = None,
     ) -> Tuple[ttnn.Tensor, Optional[Tuple[ttnn.Tensor, ttnn.Tensor]]]:
         """
         Forward pass using TTNN operations.
@@ -775,12 +797,19 @@ class GemmaBlockTTNN:
             past_key_value: Cached KV
             use_cache: Whether to return cache
             adarms_cond: Pi0.5 time conditioning vector (TTNN tensor)
+            precomputed_mod: Optional precomputed adaRMS modulations for this step/layer,
+                a 6-tuple (scale_in, shift_in, gate_in, scale_post, shift_post, gate_post)
+                computed at init. When provided, the per-layer dense projection + chunk is
+                skipped (owned externally — do NOT deallocate its tensors here).
 
         Returns:
             Tuple of (output, optional_cache)
         """
         # Pre-attention norm
-        if self.use_adarms and adarms_cond is not None:
+        if precomputed_mod is not None:
+            scale_in, shift_in, attn_gate = precomputed_mod[0], precomputed_mod[1], precomputed_mod[2]
+            normed = adarms_norm_precomputed(hidden_states, scale_in, shift_in, self.config.rms_norm_eps)
+        elif self.use_adarms and adarms_cond is not None:
             normed, attn_gate = adarms_norm_ttnn(
                 hidden_states,
                 self.input_ln_dense_weight,
@@ -810,11 +839,16 @@ class GemmaBlockTTNN:
         )
         hidden_states = gated_residual_ttnn(hidden_states, attn_output, attn_gate)
         ttnn.deallocate(attn_output)
-        if attn_gate is not None:
+        # Only deallocate attn_gate if we own it (freshly produced by adarms_norm_ttnn).
+        # When precomputed_mod is provided, the gate is a cached tensor owned by PI0ModelTTNN.
+        if attn_gate is not None and precomputed_mod is None:
             ttnn.deallocate(attn_gate)
 
         # Pre-MLP norm
-        if self.use_adarms and adarms_cond is not None:
+        if precomputed_mod is not None:
+            scale_post, shift_post, mlp_gate = precomputed_mod[3], precomputed_mod[4], precomputed_mod[5]
+            normed = adarms_norm_precomputed(hidden_states, scale_post, shift_post, self.config.rms_norm_eps)
+        elif self.use_adarms and adarms_cond is not None:
             normed, mlp_gate = adarms_norm_ttnn(
                 hidden_states,
                 self.post_attn_ln_dense_weight,
@@ -850,7 +884,8 @@ class GemmaBlockTTNN:
             ttnn.deallocate(hidden_out)
             ttnn.deallocate(hs_8b)
             ttnn.deallocate(gate_8b)
-            ttnn.deallocate(mlp_gate)
+            if precomputed_mod is None:
+                ttnn.deallocate(mlp_gate)
             # Cast back to bfloat16 for subsequent layers
             hidden_states = ttnn.typecast(hidden_states, ttnn.bfloat16)
         else:

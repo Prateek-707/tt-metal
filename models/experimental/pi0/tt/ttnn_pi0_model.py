@@ -138,6 +138,58 @@ class PI0ModelTTNN:
         weights = self.weight_loader.categorized_weights
         self.backbone = PaliGemmaBackboneTTNN(paligemma_config, weights, self.device)
 
+        # Pre-compute per-(step, layer) adaRMS modulations for Pi0.5.
+        # For each denoising step, for each expert layer, the modulation tensor
+        #     modulation = linear(adarms_cond[step], layer.input_ln_dense_{w,b})
+        # is constant (cond is constant per step, weights are frozen). Splitting it into
+        # (scale, shift, gate) triples once at init lets the per-layer critical path skip
+        # the dense projection and chunk entirely — each adaRMS call collapses to a single
+        # ttnn.rms_norm that reads cached scale/shift tensors.
+        self._precomputed_block_mods = None
+        self._precomputed_final_mod = None
+        if (
+            self.config.pi05
+            and self._precomputed_adarms_cond is not None
+            and self.backbone.use_expert_adarms
+        ):
+            expert_blocks = self.backbone.expert_blocks
+            self._precomputed_block_mods = []
+            self._precomputed_final_mod = []
+            for step_idx, cond in enumerate(self._precomputed_adarms_cond):
+                per_layer = []
+                for block in expert_blocks:
+                    mod_in = ttnn.linear(
+                        cond,
+                        block.input_ln_dense_weight,
+                        bias=block.input_ln_dense_bias,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                    scale_in, shift_in, gate_in = ttnn.chunk(mod_in, 3, dim=-1)
+                    ttnn.deallocate(mod_in)
+                    mod_post = ttnn.linear(
+                        cond,
+                        block.post_attn_ln_dense_weight,
+                        bias=block.post_attn_ln_dense_bias,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                    scale_post, shift_post, gate_post = ttnn.chunk(mod_post, 3, dim=-1)
+                    ttnn.deallocate(mod_post)
+                    per_layer.append(
+                        (scale_in, shift_in, gate_in, scale_post, shift_post, gate_post)
+                    )
+                self._precomputed_block_mods.append(per_layer)
+
+                mod_final = ttnn.linear(
+                    cond,
+                    self.backbone.expert_norm_dense_weight,
+                    bias=self.backbone.expert_norm_dense_bias,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+                scale_f, shift_f, gate_f_unused = ttnn.chunk(mod_final, 3, dim=-1)
+                ttnn.deallocate(mod_final)
+                ttnn.deallocate(gate_f_unused)
+                self._precomputed_final_mod.append((scale_f, shift_f))
+
         # Prefix embedding with backbone functions
         prefix_config = PrefixConfig(
             vlm_hidden_size=self.config.vlm_config.width,
@@ -259,6 +311,12 @@ class PI0ModelTTNN:
                 suffix_embs,
                 past_key_values=prefix_kv_cache,
                 adarms_cond=adarms_cond,
+                precomputed_block_mods=(
+                    self._precomputed_block_mods[i] if self._precomputed_block_mods is not None else None
+                ),
+                precomputed_final_mod=(
+                    self._precomputed_final_mod[i] if self._precomputed_final_mod is not None else None
+                ),
             )
 
             # Extract action output (skip state token in PI0 mode)
@@ -307,6 +365,12 @@ class PI0ModelTTNN:
                 suffix_embs,
                 past_key_values=prefix_kv_cache,
                 adarms_cond=adarms_cond,
+                precomputed_block_mods=(
+                    self._precomputed_block_mods[i] if self._precomputed_block_mods is not None else None
+                ),
+                precomputed_final_mod=(
+                    self._precomputed_final_mod[i] if self._precomputed_final_mod is not None else None
+                ),
             )
 
             if not self.config.pi05:

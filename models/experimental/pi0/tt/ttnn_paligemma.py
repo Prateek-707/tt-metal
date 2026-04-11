@@ -31,6 +31,7 @@ from .ttnn_gemma import (
     GemmaBlockTTNN,
     rms_norm_ttnn,
     adarms_norm_ttnn,
+    adarms_norm_precomputed,
     precompute_freqs_cis_meta_format,
 )
 from .ttnn_siglip import (
@@ -441,6 +442,8 @@ class PaliGemmaBackboneTTNN:
         past_key_values: Optional[List[Tuple[ttnn.Tensor, ttnn.Tensor]]] = None,
         use_cache: bool = False,
         adarms_cond: Optional[ttnn.Tensor] = None,
+        precomputed_block_mods: Optional[List] = None,
+        precomputed_final_mod: Optional[Tuple] = None,
     ) -> Tuple[ttnn.Tensor, Optional[List[Tuple[ttnn.Tensor, ttnn.Tensor]]]]:
         """
         Forward pass through action expert using TTNN.
@@ -464,6 +467,7 @@ class PaliGemmaBackboneTTNN:
 
         for i, block in enumerate(self.expert_blocks):
             past_kv = past_key_values[i] if past_key_values else None
+            block_mod = precomputed_block_mods[i] if precomputed_block_mods is not None else None
             hidden_states, new_kv = block.forward(
                 hidden_states,
                 None,  # cos - unused, native TTNN RoPE uses cos_meta stored in block
@@ -473,13 +477,22 @@ class PaliGemmaBackboneTTNN:
                 past_kv,
                 use_cache,
                 adarms_cond=adarms_cond,
+                precomputed_mod=block_mod,
             )
             if use_cache:
                 new_cache.append(new_kv)
             pass  # ReadDeviceProfiler removed for performance
 
         # Final norm using TTNN
-        if self.use_expert_adarms and adarms_cond is not None:
+        if precomputed_final_mod is not None:
+            scale_f, shift_f = precomputed_final_mod[0], precomputed_final_mod[1]
+            hidden_states = adarms_norm_precomputed(
+                hidden_states,
+                scale_f,
+                shift_f,
+                self.config.expert_config.rms_norm_eps,
+            )
+        elif self.use_expert_adarms and adarms_cond is not None:
             hidden_states, _ = adarms_norm_ttnn(
                 hidden_states,
                 self.expert_norm_dense_weight,
