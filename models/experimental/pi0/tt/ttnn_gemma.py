@@ -886,9 +886,8 @@ class GemmaBlockTTNN:
             ttnn.deallocate(gate_8b)
             if precomputed_mod is None:
                 ttnn.deallocate(mlp_gate)
-            # NOTE: hidden_states is now bfloat8_b. Subsequent layers' adaRMS and QKV
-            # matmul both accept bf8 inputs, so we skip the cast back to bfloat16 and
-            # save one typecast per layer.
+            # Cast back to bfloat16 for subsequent layers
+            hidden_states = ttnn.typecast(hidden_states, ttnn.bfloat16)
         else:
             mlp_output = self.mlp.forward(normed)
             ttnn.deallocate(normed)
