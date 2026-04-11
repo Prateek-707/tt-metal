@@ -569,8 +569,8 @@ class GemmaMLPTTNN:
         mlp_ckc = self.compute_kernel_config_hifi2
         if self.fused_gate_up is not None:
             gate_up = ttnn.linear(x, self.fused_gate_up, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=mlp_ckc)
-            # Single chunk replaces two slice ops
-            gate, up = ttnn.chunk(gate_up, 2, dim=-1)
+            gate = ttnn.slice(gate_up, [0, 0, 0], [gate_up.shape[0], gate_up.shape[1], self.mlp_dim])
+            up = ttnn.slice(gate_up, [0, 0, self.mlp_dim], [gate_up.shape[0], gate_up.shape[1], self.mlp_dim * 2])
             ttnn.deallocate(gate_up)
         else:
             gate = ttnn.linear(x, self.gate_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=mlp_ckc)
