@@ -165,6 +165,10 @@ class PI0ModelTTNN:
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     scale_in, shift_in, gate_in = ttnn.chunk(mod_in, 3, dim=-1)
+                    # Gates are read immediately in gated_residual (ttnn.mac) — stage to L1
+                    # for lower latency. Scale/shift stay in DRAM where rms_norm can pull
+                    # them on demand.
+                    gate_in = ttnn.to_memory_config(gate_in, ttnn.L1_MEMORY_CONFIG)
                     ttnn.deallocate(mod_in)
                     mod_post = ttnn.linear(
                         cond,
@@ -173,6 +177,7 @@ class PI0ModelTTNN:
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     scale_post, shift_post, gate_post = ttnn.chunk(mod_post, 3, dim=-1)
+                    gate_post = ttnn.to_memory_config(gate_post, ttnn.L1_MEMORY_CONFIG)
                     ttnn.deallocate(mod_post)
                     per_layer.append(
                         (scale_in, shift_in, gate_in, scale_post, shift_post, gate_post)
