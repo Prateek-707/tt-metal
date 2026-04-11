@@ -115,6 +115,18 @@ class PI0ModelTTNN:
         ttnn_weights = convert_suffix_weights_to_ttnn(pi0_weights, self.device)
         self.suffix_embedding = SuffixEmbeddingTTNN(suffix_config, ttnn_weights, self.device)
 
+        # Pre-scale action_out_proj weights by the Euler step size dt. Since the schedule
+        # is uniform (dt = -1/num_steps is constant), folding dt into the output projection
+        # lets project_output directly return velocity_scaled and removes one ttnn.mul per
+        # denoising step from the critical path.
+        dt_scale = -1.0 / float(self.denoise_config.num_steps)
+        for key in ("action_out_proj.weight", "action_out_proj.bias"):
+            old = self.suffix_embedding.weights[key]
+            scaled = ttnn.multiply(old, dt_scale)
+            ttnn.deallocate(old)
+            self.suffix_embedding.weights[key] = scaled
+        self._euler_dt_prescaled = True
+
         # Pre-compute per-step adaRMS conditioning for Pi0.5.
         # adarms_cond depends only on timestep value, which is fixed per step index, so the
         # time MLP (reshape + linear + silu + linear + silu) and sinusoidal embedding can be
@@ -269,11 +281,10 @@ class PI0ModelTTNN:
             else:
                 action_output = expert_output
 
-            # Project to velocity
-            velocity = self.suffix_embedding.project_output(action_output)
+            # Project to velocity (already scaled by dt: action_out_proj weights pre-scaled at init)
+            velocity_scaled = self.suffix_embedding.project_output(action_output)
 
             # Euler step ON DEVICE (no transfer per step!)
-            velocity_scaled = ttnn.mul(velocity, dt)
             x_t_ttnn = ttnn.add(x_t_ttnn, velocity_scaled, memory_config=ttnn.L1_MEMORY_CONFIG)
 
             # Clear profiler buffer after each denoising step (~500 ops)
@@ -316,8 +327,8 @@ class PI0ModelTTNN:
             else:
                 action_output = expert_output
 
-            velocity = self.suffix_embedding.project_output(action_output)
-            velocity_scaled = ttnn.mul(velocity, dt)
+            # velocity is already scaled by dt (action_out_proj weights pre-scaled at init)
+            velocity_scaled = self.suffix_embedding.project_output(action_output)
             x_t_ttnn = ttnn.add(x_t_ttnn, velocity_scaled, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         return x_t_ttnn

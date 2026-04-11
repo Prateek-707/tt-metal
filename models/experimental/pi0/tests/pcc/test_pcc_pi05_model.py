@@ -110,7 +110,7 @@ def main():
 
     # Open device
     print("\n🔌 Opening TTNN device...")
-    device = ttnn.open_device(device_id=0, l1_small_size=24576)
+    device = ttnn.open_device(device_id=int(os.environ.get("PI0_DEVICE_ID", "0")), l1_small_size=24576)
     grid = device.compute_with_storage_grid_size()
     print(f"✅ Device opened (grid: {grid.x}x{grid.y})")
 
