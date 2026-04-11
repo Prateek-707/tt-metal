@@ -307,16 +307,20 @@ class PI0ModelTTNN:
                 suffix_embs, suffix_pad, suffix_att, adarms_cond = self.embed_suffix(state_ttnn, x_t_ttnn, t_tensor)
 
             # Forward through expert with cached prefix KV (pass adarms_cond for Pi0.5)
+            precomputed_block_mods = (
+                self._precomputed_block_mods[i] if self._precomputed_block_mods is not None else None
+            )
+            precomputed_final_mod = (
+                self._precomputed_final_mod[i] if self._precomputed_final_mod is not None else None
+            )
             expert_output, _ = self.backbone.forward_expert(
                 suffix_embs,
                 past_key_values=prefix_kv_cache,
-                adarms_cond=adarms_cond,
-                precomputed_block_mods=(
-                    self._precomputed_block_mods[i] if self._precomputed_block_mods is not None else None
-                ),
-                precomputed_final_mod=(
-                    self._precomputed_final_mod[i] if self._precomputed_final_mod is not None else None
-                ),
+                # Precomputed mods fully replace the adarms_cond projection path,
+                # so pass None to skip the pre-reshape and any lingering branches.
+                adarms_cond=None if precomputed_block_mods is not None else adarms_cond,
+                precomputed_block_mods=precomputed_block_mods,
+                precomputed_final_mod=precomputed_final_mod,
             )
 
             # Extract action output (skip state token in PI0 mode)
@@ -361,16 +365,20 @@ class PI0ModelTTNN:
             else:
                 suffix_embs, suffix_pad, suffix_att, adarms_cond = self.embed_suffix(state_ttnn, x_t_ttnn, t_tensor)
 
+            precomputed_block_mods = (
+                self._precomputed_block_mods[i] if self._precomputed_block_mods is not None else None
+            )
+            precomputed_final_mod = (
+                self._precomputed_final_mod[i] if self._precomputed_final_mod is not None else None
+            )
             expert_output, _ = self.backbone.forward_expert(
                 suffix_embs,
                 past_key_values=prefix_kv_cache,
-                adarms_cond=adarms_cond,
-                precomputed_block_mods=(
-                    self._precomputed_block_mods[i] if self._precomputed_block_mods is not None else None
-                ),
-                precomputed_final_mod=(
-                    self._precomputed_final_mod[i] if self._precomputed_final_mod is not None else None
-                ),
+                # Precomputed mods fully replace the adarms_cond projection path,
+                # so pass None to skip the pre-reshape and any lingering branches.
+                adarms_cond=None if precomputed_block_mods is not None else adarms_cond,
+                precomputed_block_mods=precomputed_block_mods,
+                precomputed_final_mod=precomputed_final_mod,
             )
 
             if not self.config.pi05:
