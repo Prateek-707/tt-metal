@@ -45,7 +45,7 @@ def main():
     config = create_pi05_config()
     weight_loader = PI0WeightLoader(CHECKPOINT_PATH)
 
-    device = ttnn.open_device(device_id=0, l1_small_size=24576)
+    device = ttnn.open_device(device_id=int(os.environ.get("PI0_DEVICE_ID", "0")), l1_small_size=24576)
     print(f"Device: {device}")
 
     try:

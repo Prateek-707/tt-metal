@@ -115,6 +115,19 @@ class PI0ModelTTNN:
         ttnn_weights = convert_suffix_weights_to_ttnn(pi0_weights, self.device)
         self.suffix_embedding = SuffixEmbeddingTTNN(suffix_config, ttnn_weights, self.device)
 
+        # Pre-compute per-step adaRMS conditioning for Pi0.5.
+        # adarms_cond depends only on timestep value, which is fixed per step index, so the
+        # time MLP (reshape + linear + silu + linear + silu) and sinusoidal embedding can be
+        # hoisted out of the denoising loop, saving ~10 ops/step on the critical path.
+        self._precomputed_adarms_cond = None
+        if self.config.pi05:
+            self._precomputed_adarms_cond = []
+            for t_tensor in self._precomputed_timesteps:
+                time_emb = self.suffix_embedding.embed_timestep(t_tensor)
+                adarms_cond = self.suffix_embedding.compute_adarms_cond_from_time(time_emb)
+                self._precomputed_adarms_cond.append(adarms_cond)
+                ttnn.deallocate(time_emb)
+
         # Backbone
         paligemma_config = PaliGemmaConfig(
             vlm_config=self.config.vlm_config,
@@ -234,7 +247,12 @@ class PI0ModelTTNN:
             t_tensor = self._precomputed_timesteps[i]
 
             # Embed suffix (x_t_ttnn already on device - no transfer!)
-            suffix_embs, suffix_pad, suffix_att, adarms_cond = self.embed_suffix(state_ttnn, x_t_ttnn, t_tensor)
+            if self.config.pi05 and self._precomputed_adarms_cond is not None:
+                suffix_embs, suffix_pad, suffix_att, adarms_cond = self.suffix_embedding.embed_suffix_pi05_cached(
+                    x_t_ttnn, self._precomputed_adarms_cond[i]
+                )
+            else:
+                suffix_embs, suffix_pad, suffix_att, adarms_cond = self.embed_suffix(state_ttnn, x_t_ttnn, t_tensor)
 
             # Forward through expert with cached prefix KV (pass adarms_cond for Pi0.5)
             expert_output, _ = self.backbone.forward_expert(
@@ -278,7 +296,12 @@ class PI0ModelTTNN:
             dt = timesteps[i + 1] - timesteps[i]
             t_tensor = self._precomputed_timesteps[i]
 
-            suffix_embs, suffix_pad, suffix_att, adarms_cond = self.embed_suffix(state_ttnn, x_t_ttnn, t_tensor)
+            if self.config.pi05 and self._precomputed_adarms_cond is not None:
+                suffix_embs, suffix_pad, suffix_att, adarms_cond = self.suffix_embedding.embed_suffix_pi05_cached(
+                    x_t_ttnn, self._precomputed_adarms_cond[i]
+                )
+            else:
+                suffix_embs, suffix_pad, suffix_att, adarms_cond = self.embed_suffix(state_ttnn, x_t_ttnn, t_tensor)
 
             expert_output, _ = self.backbone.forward_expert(
                 suffix_embs,
