@@ -162,7 +162,7 @@ class PI0ModelTTNN:
                         cond,
                         block.input_ln_dense_weight,
                         bias=block.input_ln_dense_bias,
-                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     scale_in, shift_in, gate_in = ttnn.chunk(mod_in, 3, dim=-1)
                     ttnn.deallocate(mod_in)
@@ -170,7 +170,7 @@ class PI0ModelTTNN:
                         cond,
                         block.post_attn_ln_dense_weight,
                         bias=block.post_attn_ln_dense_bias,
-                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     scale_post, shift_post, gate_post = ttnn.chunk(mod_post, 3, dim=-1)
                     ttnn.deallocate(mod_post)
@@ -183,7 +183,7 @@ class PI0ModelTTNN:
                     cond,
                     self.backbone.expert_norm_dense_weight,
                     bias=self.backbone.expert_norm_dense_bias,
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
                 scale_f, shift_f, gate_f_unused = ttnn.chunk(mod_final, 3, dim=-1)
                 ttnn.deallocate(mod_final)
