@@ -73,6 +73,13 @@ enum class SfpuType : std::uint32_t
     abs
 };
 
+enum class BinaryOp : std::uint8_t
+{
+    ADD,
+    SUB,
+    MUL,
+};
+
 enum class DstSync : std::uint8_t
 {
     SyncHalf,
