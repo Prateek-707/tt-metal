@@ -18,8 +18,10 @@
 #include <random>
 #include <unordered_set>
 #include <string>
+#include <string_view>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
@@ -4129,6 +4131,120 @@ TEST_F(TopologyMapperUtilsTest, MockCluster3Pod16x8_MockSubcontextMultiMgd) {
     }
     EXPECT_GE(n_valid_groupings_16, 1u) << "Merged valid MESH groupings should include 4x4 (16 ASIC) matches";
     EXPECT_GE(n_valid_groupings_8, 1u) << "Merged valid MESH groupings should include 2x4 (8 ASIC) matches";
+}
+
+TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_RealMgdsOverlappingMeshIdsThrows) {
+    using namespace ::tt::tt_fabric;
+
+    const char* tt_metal_home = std::getenv("TT_METAL_HOME");
+    ASSERT_NE(tt_metal_home, nullptr) << "TT_METAL_HOME environment variable must be set";
+
+    const std::filesystem::path mgd_4x4 = std::filesystem::path(tt_metal_home) / "tests/tt_metal/tt_fabric/" /
+                                          "custom_mesh_descriptors/bh_galaxy_single_4x4_mesh.textproto";
+    const std::filesystem::path mgd_dual_2x4 = std::filesystem::path(tt_metal_home) / "tests/tt_metal/tt_fabric/" /
+                                               "custom_mesh_descriptors/bh_galaxy_dual_2x4_intermesh.textproto";
+
+    ASSERT_TRUE(std::filesystem::exists(mgd_4x4)) << "MGD file not found: " << mgd_4x4;
+    ASSERT_TRUE(std::filesystem::exists(mgd_dual_2x4)) << "MGD file not found: " << mgd_dual_2x4;
+
+    MeshGraphDescriptor mesh_4x4{mgd_4x4};
+    MeshGraphDescriptor mesh_dual{mgd_dual_2x4};
+
+    const LogicalMultiMeshGraph logical_4x4 = build_logical_multi_mesh_adjacency_graph(mesh_4x4);
+    const LogicalMultiMeshGraph logical_dual = build_logical_multi_mesh_adjacency_graph(mesh_dual);
+
+    EXPECT_THROW({ (void)merge_logical_multi_mesh_adjacency_graphs({logical_4x4, logical_dual}); }, std::runtime_error);
+}
+
+TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_DisjointMeshIdsMerges) {
+    using namespace ::tt::tt_fabric;
+
+    static constexpr const char* kMgdMesh0 = R"(
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 1 ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+}
+graph_descriptors {
+  name: "G0"
+  type: "FABRIC"
+  instances { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
+}
+top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
+)";
+
+    static constexpr const char* kMgdMesh1 = R"(
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 1 ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+}
+graph_descriptors {
+  name: "G0"
+  type: "FABRIC"
+  instances { mesh { mesh_descriptor: "M0" mesh_id: 1 } }
+}
+top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
+)";
+
+    MeshGraphDescriptor mgd_a{std::string(kMgdMesh0)};
+    MeshGraphDescriptor mgd_b{std::string(kMgdMesh1)};
+
+    const LogicalMultiMeshGraph logical_a = build_logical_multi_mesh_adjacency_graph(mgd_a);
+    const LogicalMultiMeshGraph logical_b = build_logical_multi_mesh_adjacency_graph(mgd_b);
+
+    const LogicalMultiMeshGraph merged = merge_logical_multi_mesh_adjacency_graphs({logical_a, logical_b});
+
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.size(), 2u);
+    ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{0}));
+    ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{1}));
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{0}).get_nodes().size(), 1u);
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{1}).get_nodes().size(), 1u);
+
+    EXPECT_EQ(merged.mesh_level_graph_.get_nodes().size(), 2u);
+    EXPECT_TRUE(merged.mesh_level_graph_.get_neighbors(MeshId{0}).empty());
+    EXPECT_TRUE(merged.mesh_level_graph_.get_neighbors(MeshId{1}).empty());
+}
+
+TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_TwoBhGalaxy4x4DisjointMeshIds) {
+    // Two copies of bh_galaxy_single_4x4: first keeps mesh_id 0; second replaces mesh_id with 10 so merge succeeds.
+    using namespace ::tt::tt_fabric;
+
+    const char* tt_metal_home = std::getenv("TT_METAL_HOME");
+    ASSERT_NE(tt_metal_home, nullptr) << "TT_METAL_HOME environment variable must be set";
+
+    const std::filesystem::path mgd_4x4_path = std::filesystem::path(tt_metal_home) / "tests/tt_metal/tt_fabric/" /
+                                               "custom_mesh_descriptors/bh_galaxy_single_4x4_mesh.textproto";
+    ASSERT_TRUE(std::filesystem::exists(mgd_4x4_path)) << "MGD file not found: " << mgd_4x4_path;
+
+    std::ifstream in(mgd_4x4_path);
+    ASSERT_TRUE(in.good());
+    std::string mgd_text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    MeshGraphDescriptor mgd_first{mgd_text};
+
+    const std::string mesh_id_10 = "mesh_id: 10";
+    const auto pos = mgd_text.find("mesh_id: 0");
+    ASSERT_NE(pos, std::string::npos) << "expected mesh_id: 0 in fixture proto";
+    static constexpr std::string_view kMeshId0Token = "mesh_id: 0";
+    mgd_text.replace(pos, kMeshId0Token.size(), mesh_id_10);
+    MeshGraphDescriptor mgd_second_shifted{mgd_text};
+
+    const LogicalMultiMeshGraph logical_first = build_logical_multi_mesh_adjacency_graph(mgd_first);
+    const LogicalMultiMeshGraph logical_second = build_logical_multi_mesh_adjacency_graph(mgd_second_shifted);
+
+    const LogicalMultiMeshGraph merged = merge_logical_multi_mesh_adjacency_graphs({logical_first, logical_second});
+
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.size(), 2u);
+    ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{0}));
+    ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{10}));
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{0}).get_nodes().size(), 16u);
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{10}).get_nodes().size(), 16u);
+    EXPECT_EQ(merged.mesh_level_graph_.get_nodes().size(), 2u);
 }
 
 TEST_F(TopologyMapperUtilsTest, MockCluster3Pod16x8_TriplePod) {
