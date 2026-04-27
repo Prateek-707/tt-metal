@@ -48,6 +48,7 @@ std::set<ChipId> PinnedMemoryCache::compute_mmio_device_ids(const std::set<ChipI
 }
 
 void PinnedMemoryCache::erase_entry(std::list<CacheEntry>::iterator it) {
+    const size_t entry_size_bytes = it->pinned_memory->get_buffer_size();
     auto [range_begin, range_end] = address_map_.equal_range(it->host_address);
     for (auto map_it = range_begin; map_it != range_end; ++map_it) {
         if (map_it->second == it) {
@@ -55,7 +56,49 @@ void PinnedMemoryCache::erase_entry(std::list<CacheEntry>::iterator it) {
             break;
         }
     }
+    current_size_bytes_ =
+        entry_size_bytes <= current_size_bytes_ ? current_size_bytes_ - entry_size_bytes : static_cast<size_t>(0);
     lru_entries_.erase(it);
+}
+
+bool PinnedMemoryCache::evict_oldest_entry() {
+    for (auto it = lru_entries_.begin(); it != lru_entries_.end(); ++it) {
+        if (it->pinned_memory.use_count() > 1) {
+            continue;
+        }
+        erase_entry(it);
+        return true;
+    }
+    return false;
+}
+
+bool PinnedMemoryCache::evict_oldest_entry_for_mmio_ids(const std::set<ChipId>& target_mmio_ids) {
+    for (auto it = lru_entries_.begin(); it != lru_entries_.end(); ++it) {
+        if (it->pinned_memory.use_count() > 1) {
+            continue;
+        }
+        for (ChipId mmio_id : it->mmio_device_ids) {
+            if (target_mmio_ids.contains(mmio_id)) {
+                erase_entry(it);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool PinnedMemoryCache::evict_oldest_until_within_limit(size_t incoming_size_bytes) {
+    const size_t cache_limit_bytes = MetalContext::instance().rtoptions().get_pinned_memory_cache_limit_bytes();
+    if (incoming_size_bytes > cache_limit_bytes) {
+        return false;
+    }
+
+    while (current_size_bytes_ > cache_limit_bytes - incoming_size_bytes) {
+        if (!evict_oldest_entry()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool PinnedMemoryCache::has_conflicting_entry(const void* host_addr, const std::set<ChipId>& target_mmio_ids) const {
@@ -149,12 +192,17 @@ std::shared_ptr<PinnedMemory> PinnedMemoryCache::try_pin(
                 }
             }
             if (mmio_overlap) {
-                lru_entries_.erase(list_it);
-                map_it = address_map_.erase(map_it);
+                auto next_map_it = std::next(map_it);
+                erase_entry(list_it);
+                map_it = next_map_it;
             } else {
                 ++map_it;
             }
         }
+    }
+
+    if (!evict_oldest_until_within_limit(buffer_size)) {
+        return nullptr;
     }
 
     // Try to create a new pinned region. On failure, evict the oldest entry that
@@ -171,27 +219,12 @@ std::shared_ptr<PinnedMemory> PinnedMemoryCache::try_pin(
             CacheEntry entry{pinned, host_addr, target_device_ids, target_mmio_ids, map_to_noc};
             lru_entries_.push_back(std::move(entry));
             address_map_.emplace(host_addr, std::prev(lru_entries_.end()));
+            current_size_bytes_ += pinned->get_buffer_size();
             return pinned;
         } catch (...) {
             // Pin limit exceeded. Find the oldest LRU entry that shares an MMIO device
             // with the target and evict it to free a kernel pin slot.
-            bool evicted = false;
-            for (auto it = lru_entries_.begin(); it != lru_entries_.end(); ++it) {
-                if (it->pinned_memory.use_count() > 1) {
-                    continue;
-                }
-                for (ChipId mmio_id : it->mmio_device_ids) {
-                    if (target_mmio_ids.contains(mmio_id)) {
-                        erase_entry(it);
-                        evicted = true;
-                        break;
-                    }
-                }
-                if (evicted) {
-                    break;
-                }
-            }
-            if (!evicted) {
+            if (!evict_oldest_entry_for_mmio_ids(target_mmio_ids)) {
                 // No evictable entries on the relevant MMIO device; give up.
                 return nullptr;
             }
@@ -206,8 +239,10 @@ void PinnedMemoryCache::release(const DistributedHostBuffer& buffer) {
         const void* addr = static_cast<const void*>(shard.view_bytes().data());
         auto [range_begin, range_end] = address_map_.equal_range(addr);
         for (auto map_it = range_begin; map_it != range_end;) {
-            lru_entries_.erase(map_it->second);
-            map_it = address_map_.erase(map_it);
+            auto list_it = map_it->second;
+            auto next_map_it = std::next(map_it);
+            erase_entry(list_it);
+            map_it = next_map_it;
         }
     });
 }

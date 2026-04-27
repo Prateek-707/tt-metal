@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -31,9 +32,10 @@ namespace tt::tt_metal::experimental {
  * tensor read/write paths. HostBuffer::pinned_memory_ is only populated
  * transiently (during enqueue_read calls) and cleared immediately afterward.
  *
- * When pinning fails due to the kernel pin limit being exhausted, the cache
- * evicts the oldest entry that shares an MMIO device with the failing pin and
- * retries, repeating until either success or no evictable entries remain.
+ * The cache evicts global LRU entries to keep total cached pinned memory under
+ * the runtime-configured limit. When pinning fails due to the kernel pin limit
+ * being exhausted, it evicts the oldest entry that shares an MMIO device with
+ * the failing pin and retries.
  *
  * Two cleanup hooks ensure PinnedMemory never outlives its underlying memory
  * or its device:
@@ -53,7 +55,8 @@ public:
      * @brief Try to obtain pinned memory for a HostBuffer.
      *
      * If the buffer is already cached (by host address), returns the existing
-     * PinnedMemory immediately. Otherwise creates a new one, retrying after
+     * PinnedMemory immediately. Otherwise evicts global LRU entries to make
+     * room under the cache-size limit, then creates a new one, retrying after
      * evicting LRU entries on the target MMIO device if creation fails.
      * Returns nullptr on permanent failure (not an error condition).
      *
@@ -110,6 +113,15 @@ private:
     // Erase the entry pointed to by `it` from both lru_entries_ and address_map_.
     void erase_entry(std::list<CacheEntry>::iterator it);
 
+    // Evict oldest unreferenced entries until adding `incoming_size_bytes` keeps the cache under its limit.
+    bool evict_oldest_until_within_limit(size_t incoming_size_bytes);
+
+    // Evict the oldest unreferenced entry across all MMIO devices.
+    bool evict_oldest_entry();
+
+    // Evict the oldest unreferenced entry that overlaps the target MMIO devices.
+    bool evict_oldest_entry_for_mmio_ids(const std::set<int>& target_mmio_ids);
+
     // Check whether any existing entry for `host_addr` has MMIO overlap with
     // `target_mmio_ids` and is still referenced externally (use_count > 1),
     // which would prevent the kernel driver from accepting a new pin.
@@ -118,6 +130,7 @@ private:
     std::mutex mutex_;
     std::list<CacheEntry> lru_entries_;  // front = oldest (LRU candidate)
     std::unordered_multimap<const void*, std::list<CacheEntry>::iterator> address_map_;
+    size_t current_size_bytes_ = 0;
 };
 
 }  // namespace tt::tt_metal::experimental
