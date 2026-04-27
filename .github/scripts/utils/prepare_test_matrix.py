@@ -114,7 +114,9 @@ def load_tests(tests_yaml_path):
         tests = yaml.safe_load(f)
 
     if not isinstance(tests, list):
-        print(f"::error::Test matrix file must contain a list of tests: {tests_yaml_path}")
+        print(
+            f"::error::Test matrix file must contain a list of tests: {tests_yaml_path}"
+        )
         sys.exit(1)
 
     return tests
@@ -145,7 +147,9 @@ def build_test_matrix(tests, enabled_skus, sku_config):
     # Validate that all enabled SKUs exist in config
     for sku in enabled_skus:
         if sku not in sku_config:
-            print(f"::error::SKU '{sku}' not found in SKU configuration. Available SKUs: {list(sku_config.keys())}")
+            print(
+                f"::error::SKU '{sku}' not found in SKU configuration. Available SKUs: {list(sku_config.keys())}"
+            )
             sys.exit(1)
 
     filtered_tests = []
@@ -156,7 +160,9 @@ def build_test_matrix(tests, enabled_skus, sku_config):
 
         # Skip tests without skus
         if not test_skus or not isinstance(test_skus, dict):
-            print(f"::warning::Test '{test_name}' has no valid 'skus' mapping, skipping")
+            print(
+                f"::warning::Test '{test_name}' has no valid 'skus' mapping, skipping"
+            )
             continue
 
         # Determine which of this test's SKUs are enabled
@@ -169,7 +175,9 @@ def build_test_matrix(tests, enabled_skus, sku_config):
             sku_test_config = test_skus[sku_name]
 
             if sku_name not in sku_config:
-                print(f"::warning::SKU '{sku_name}' for test '{test_name}' not found in SKU config, skipping")
+                print(
+                    f"::warning::SKU '{sku_name}' for test '{test_name}' not found in SKU config, skipping"
+                )
                 continue
 
             # Start from test copy so all keys (model, arch, etc.) are preserved
@@ -178,6 +186,10 @@ def build_test_matrix(tests, enabled_skus, sku_config):
             entry["sku"] = sku_name
             entry["timeout"] = sku_test_config.get("timeout", 0)
             entry["runs_on"] = sku_config[sku_name].get("runs_on", [])
+            # TEMPORARY: redirect every leg to the shield runner for
+            # ai-summary integration trial on branch
+            # ppetrovic/all-model-tests-ai-summary. Remove before merge.
+            entry["runs_on"] = ["pp-shield-testing"]
             if append_sku_to_name:
                 entry["name"] = f"{test_name} [{sku_name}]"
             for key, value in sku_test_config.items():
@@ -187,7 +199,9 @@ def build_test_matrix(tests, enabled_skus, sku_config):
             filtered_tests.append(entry)
 
     if not filtered_tests:
-        print(f"::error::No tests selected for enabled SKUs '{','.join(enabled_skus)}'. Failing pipeline.")
+        print(
+            f"::error::No tests selected for enabled SKUs '{','.join(enabled_skus)}'. Failing pipeline."
+        )
         sys.exit(1)
 
     return filtered_tests
@@ -195,7 +209,9 @@ def build_test_matrix(tests, enabled_skus, sku_config):
 
 def main():
     if len(sys.argv) != 4:
-        print("Usage: python prepare_test_matrix.py <tests_yaml_path> <enabled_skus> <sku_config_yaml_path>")
+        print(
+            "Usage: python prepare_test_matrix.py <tests_yaml_path> <enabled_skus> <sku_config_yaml_path>"
+        )
         print("  enabled_skus: comma-separated list, or ALL_SKUS_IN_TESTS")
         print(
             'Example: python prepare_test_matrix.py tests/pipeline_reorg/galaxy_e2e_tests.yaml "wh_galaxy,bh_galaxy" .github/sku_config.yaml'
