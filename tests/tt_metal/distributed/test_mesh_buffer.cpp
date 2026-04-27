@@ -57,6 +57,22 @@ static_assert(std::is_move_assignable_v<MeshBuffer>, "MeshBuffer should be move 
 using MeshBufferTest2x4 = MeshDevice2x4Fixture;
 using MeshBufferTestSuite = GenericMeshDeviceFixture;
 
+class ScopedPinnedMemoryCacheLimit {
+public:
+    explicit ScopedPinnedMemoryCacheLimit(size_t limit_bytes) :
+        previous_limit_bytes_(
+            tt::tt_metal::MetalContext::instance().rtoptions().get_pinned_memory_cache_limit_bytes()) {
+        tt::tt_metal::MetalContext::instance().rtoptions().set_pinned_memory_cache_limit_bytes(limit_bytes);
+    }
+
+    ~ScopedPinnedMemoryCacheLimit() {
+        tt::tt_metal::MetalContext::instance().rtoptions().set_pinned_memory_cache_limit_bytes(previous_limit_bytes_);
+    }
+
+private:
+    size_t previous_limit_bytes_;
+};
+
 struct DeviceLocalShardedBufferTestConfig {
     Shape2D num_pages_per_core;
     Shape2D num_cores;
@@ -916,6 +932,68 @@ TEST_F(MeshBufferTestSuite, PinnedMemoryCacheUpgradesCoverageForSameHostBuffer) 
     auto cleanup_buffer = DistributedHostBuffer::create(mesh_device_->shape());
     cleanup_buffer.emplace_shard(first_coord, [&host_buffer]() { return host_buffer; });
     experimental::PinnedMemoryCache::instance().release(cleanup_buffer);
+}
+
+TEST_F(MeshBufferTestSuite, PinnedMemoryCacheEvictsOldestEntryToStayWithinLimit) {
+    const auto pinning_params = experimental::GetMemoryPinningParameters(*mesh_device_);
+    if (!pinning_params.can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+        return;
+    }
+    if (pinning_params.max_pins < 2) {
+        GTEST_SKIP() << "Requires enough pin slots to keep two cache entries resident";
+        return;
+    }
+
+    constexpr int device_read_align = 64;
+    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
+    ASSERT_TRUE(device_read_align % hal.get_read_alignment(HalMemType::HOST) == 0)
+        << "Source vector alignment must be equal to PCIE read alignment: " << hal.get_read_alignment(HalMemType::HOST)
+        << std::endl;
+
+    const uint32_t single_tile_size = ::tt::tile_size(DataFormat::UInt32);
+    const auto num_words = single_tile_size / sizeof(uint32_t);
+    using AlignedVector = std::vector<uint32_t, tt::stl::aligned_allocator<uint32_t, device_read_align>>;
+    auto src0 = std::make_shared<AlignedVector>(num_words, 0);
+    auto src1 = std::make_shared<AlignedVector>(num_words, 1);
+    auto src2 = std::make_shared<AlignedVector>(num_words, 2);
+
+    HostBuffer host_buffer0(tt::stl::Span<uint32_t>(src0->data(), num_words), MemoryPin(src0));
+    HostBuffer host_buffer1(tt::stl::Span<uint32_t>(src1->data(), num_words), MemoryPin(src1));
+    HostBuffer host_buffer2(tt::stl::Span<uint32_t>(src2->data(), num_words), MemoryPin(src2));
+
+    const auto first_coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    const auto single_coord_range = MeshCoordinateRangeSet(MeshCoordinateRange(first_coord, first_coord));
+    ScopedPinnedMemoryCacheLimit cache_limit(2 * single_tile_size);
+
+    auto first_pin =
+        experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, single_coord_range, host_buffer0, true);
+    ASSERT_TRUE(first_pin);
+    std::weak_ptr<experimental::PinnedMemory> first_weak = first_pin;
+    first_pin.reset();
+
+    auto second_pin =
+        experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, single_coord_range, host_buffer1, true);
+    ASSERT_TRUE(second_pin);
+    std::weak_ptr<experimental::PinnedMemory> second_weak = second_pin;
+    second_pin.reset();
+
+    auto third_pin =
+        experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, single_coord_range, host_buffer2, true);
+    ASSERT_TRUE(third_pin);
+    third_pin.reset();
+
+    EXPECT_TRUE(first_weak.expired());
+    EXPECT_FALSE(second_weak.expired());
+
+    auto cleanup = [this, first_coord](HostBuffer& host_buffer) {
+        auto cleanup_buffer = DistributedHostBuffer::create(mesh_device_->shape());
+        cleanup_buffer.emplace_shard(first_coord, [&host_buffer]() { return host_buffer; });
+        experimental::PinnedMemoryCache::instance().release(cleanup_buffer);
+    };
+    cleanup(host_buffer0);
+    cleanup(host_buffer1);
+    cleanup(host_buffer2);
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueReadShardsWithPinnedMemoryFullRangeUnaligned) {
