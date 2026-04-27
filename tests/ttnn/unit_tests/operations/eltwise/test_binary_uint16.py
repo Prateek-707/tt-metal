@@ -57,9 +57,6 @@ def test_binary_add_uint16_bcast(a_shape, b_shape, low_a, high_a, low_b, high_b,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     output_tensor = ttnn.add(input_tensor_a, input_tensor_b)
-    # Since to_torch converts ttnn.uint16 to int16 and then to int32, there will be an output mismatch
-    # We can typecast ttnn.uint16 to ttnn.uint32 to avoid this mismatch
-    output_tensor = ttnn.typecast(output_tensor, dtype=ttnn.uint32)
     output_tensor = ttnn.to_torch(output_tensor, dtype=torch.int32)
 
     assert torch.equal(output_tensor, torch_output_tensor)
@@ -215,7 +212,6 @@ def test_binary_sub_uint16_bcast(a_shape, b_shape, low_a, high_a, low_b, high_b,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     output_tensor = ttnn.sub(input_tensor_a, input_tensor_b)
-    output_tensor = ttnn.typecast(output_tensor, dtype=ttnn.uint32)
     output_tensor = ttnn.to_torch(output_tensor, dtype=torch.int32)
 
     assert torch.equal(output_tensor, torch_output_tensor)
@@ -355,9 +351,6 @@ def test_binary_bitwise_op_uint16(a_shape, b_shape, low_a, high_a, low_b, high_b
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     output_tensor = bitwise_op(input_tensor_a, input_tensor_b)
-    # Since to_torch converts ttnn.uint16 to int16 and then to int32, there will be an output mismatch
-    # We can typecast ttnn.uint16 to ttnn.uint32 to avoid this mismatch
-    output_tensor = ttnn.typecast(output_tensor, dtype=ttnn.uint32)
     output_tensor = ttnn.to_torch(output_tensor, dtype=torch.int32)
 
     assert torch.equal(output_tensor, torch_output_tensor)
@@ -476,7 +469,6 @@ def test_binary_mul_uint16_bcast(a_shape, b_shape, low_a, high_a, low_b, high_b,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     output_tensor = ttnn.mul(input_tensor_a, input_tensor_b)
-    output_tensor = ttnn.typecast(output_tensor, dtype=ttnn.uint32)
     output_tensor = ttnn.to_torch(output_tensor, dtype=torch.int32)
 
     assert torch.equal(output_tensor, torch_output_tensor)
@@ -568,9 +560,6 @@ def test_binary_logical_uint16_bcast(a_shape, b_shape, ttnn_op, low_a, high_a, l
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     output_tensor = ttnn_op(input_tensor_a, input_tensor_b)
-    # Since to_torch converts ttnn.uint16 to int16 and then to int32, there will be an output mismatch
-    # We can typecast ttnn.uint16 to ttnn.uint32 to avoid this mismatch
-    output_tensor = ttnn.typecast(output_tensor, dtype=ttnn.uint32)
     output_tensor = ttnn.to_torch(output_tensor, dtype=torch.int32)
 
     assert torch.equal(output_tensor, torch_output_tensor)
@@ -606,7 +595,6 @@ def test_binary_logical_uint16_edge_cases(ttnn_op, device):
     golden_function = ttnn.get_golden_function(ttnn_op)
     torch_output_tensor = golden_function(torch_input_tensor_a, torch_input_tensor_b, device=device)
     output_tensor = ttnn_op(input_tensor_a, input_tensor_b)
-    output_tensor = ttnn.typecast(output_tensor, dtype=ttnn.uint32)
     output_tensor = ttnn.to_torch(output_tensor, dtype=torch.int32)
 
     assert torch.equal(output_tensor, torch_output_tensor)
