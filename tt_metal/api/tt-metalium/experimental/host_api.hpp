@@ -82,6 +82,15 @@ struct QuasarComputeConfig {
     //     CreateKernel(program, "kernel.cpp", core, QuasarComputeConfig{.compile_args = compile_args,
     //     .named_compile_args = named_compile_args})
     std::unordered_map<std::string, uint32_t> named_compile_args;
+
+    // Flag to enable rapid porting of compute kernels from WH/BH to Quasar.
+    // If set to true, each reserved QuasarComputeProcessor gets its own linker
+    // layout for globals (per-NEO slices) and its own JIT binary, matching legacy
+    // Wormhole-style isolation. If false (default), processors that share the same
+    // TRISC lane index across NEOs (same QuasarComputeProcessor % 4) share one
+    // kernel ELF and shared global storage for that lane.
+    bool is_legacy_kernel = false;
+
     // Set the compiler and linker optimization level
     KernelBuildOptLevel opt_level = KernelBuildOptLevel::O3;
 };
