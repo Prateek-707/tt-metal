@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <bit>
 #include <vector>
 
 #include "moreh_adam_device_operation.hpp"
@@ -11,23 +12,25 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 
 namespace ttnn::operations::moreh::moreh_adam {
-MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::ProgramFactory::create(
+
+tt::tt_metal::ProgramDescriptor MorehAdamOperation::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output_tensor) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
     const auto& param_in = tensor_args.param_in;
     const auto& grad = tensor_args.grad;
     const auto& exp_avg_in = tensor_args.exp_avg_in;
     const auto& exp_avg_sq_in = tensor_args.exp_avg_sq_in;
 
-    auto& output_tensors = output_tensor;
-
     auto max_exp_avg_sq_in = tensor_args.max_exp_avg_sq_in;
 
-    auto& param_out = output_tensors.at(0).value();
-    auto& exp_avg_out = output_tensors.at(1).value();
-    auto& exp_avg_sq_out = output_tensors.at(2).value();
-    auto max_exp_avg_sq_out = output_tensors.at(3);
+    auto& param_out = output_tensor.at(0).value();
+    auto& exp_avg_out = output_tensor.at(1).value();
+    auto& exp_avg_sq_out = output_tensor.at(2).value();
+    auto max_exp_avg_sq_out = output_tensor.at(3);
 
     auto lr = operation_attributes.lr;
     auto beta1 = operation_attributes.beta1;
@@ -40,8 +43,6 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
     auto compute_kernel_config = operation_attributes.compute_kernel_config;
 
     uint32_t num_tiles = param_in.physical_volume() / tt::constants::TILE_HW;
-
-    Program program{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Device Setup
@@ -62,39 +63,48 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
     ////////////////////////////////////////////////////////////////////////////
     auto data_format = tt::tt_metal::datatype_to_dataformat_converter(param_in.dtype());
     auto intermed_cb_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : data_format;
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        data_format,
-        {
-            {tt::CBIndex::c_0, 1},                      // param_in
-            {tt::CBIndex::c_1, 1},                      // grad
-            {tt::CBIndex::c_2, 1},                      // exp_avg_in
-            {tt::CBIndex::c_3, 1},                      // exp_avg_sq_in
-            {tt::CBIndex::c_4, 1},                      // max_exp_avg_sq_in (optional)
-            {tt::CBIndex::c_5, 5, intermed_cb_format},  // lr, beta1, beta2, eps, weight_decay
-            {tt::CBIndex::c_6, 1, intermed_cb_format},  // 1.0f
 
-            {tt::CBIndex::c_24, 1, intermed_cb_format},  // tmp_grad
-            {tt::CBIndex::c_25, 1, intermed_cb_format},  // tmp_exp_avg
-            {tt::CBIndex::c_26, 1, intermed_cb_format},  // tmp_exp_avg_sq
-            {tt::CBIndex::c_27, 1, intermed_cb_format},  // tmp_max_exp_avg_sq
-            {tt::CBIndex::c_28, 1, intermed_cb_format},  //
-            {tt::CBIndex::c_29, 1, intermed_cb_format},  //
-            {tt::CBIndex::c_30, 1, intermed_cb_format},  // tmp1
-            {tt::CBIndex::c_31, 1, intermed_cb_format},  // tmp2
+    ProgramDescriptor desc;
 
-            {tt::CBIndex::c_16, 1},  // param_out
-            {tt::CBIndex::c_17, 1},  // exp_avg_out
-            {tt::CBIndex::c_18, 1},  // exp_avg_sq_out
-            {tt::CBIndex::c_19, 1},  // max_exp_avg_sq_out (optional)
+    auto add_cb = [&](CBIndex cb_id, uint32_t num_tiles, tt::DataFormat fmt) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_tiles * tile_size(fmt),
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_id),
+                .data_format = fmt,
+                .page_size = tile_size(fmt),
+            }}},
         });
+    };
+
+    add_cb(CBIndex::c_0, 1, data_format);         // param_in
+    add_cb(CBIndex::c_1, 1, data_format);         // grad
+    add_cb(CBIndex::c_2, 1, data_format);         // exp_avg_in
+    add_cb(CBIndex::c_3, 1, data_format);         // exp_avg_sq_in
+    add_cb(CBIndex::c_4, 1, data_format);         // max_exp_avg_sq_in (optional)
+    add_cb(CBIndex::c_5, 5, intermed_cb_format);  // lr, beta1, beta2, eps, weight_decay
+    add_cb(CBIndex::c_6, 1, intermed_cb_format);  // 1.0f
+
+    add_cb(CBIndex::c_24, 1, intermed_cb_format);  // tmp_grad
+    add_cb(CBIndex::c_25, 1, intermed_cb_format);  // tmp_exp_avg
+    add_cb(CBIndex::c_26, 1, intermed_cb_format);  // tmp_exp_avg_sq
+    add_cb(CBIndex::c_27, 1, intermed_cb_format);  // tmp_max_exp_avg_sq
+    add_cb(CBIndex::c_28, 1, intermed_cb_format);  //
+    add_cb(CBIndex::c_29, 1, intermed_cb_format);  //
+    add_cb(CBIndex::c_30, 1, intermed_cb_format);  // tmp1
+    add_cb(CBIndex::c_31, 1, intermed_cb_format);  // tmp2
+
+    add_cb(CBIndex::c_16, 1, data_format);  // param_out
+    add_cb(CBIndex::c_17, 1, data_format);  // exp_avg_out
+    add_cb(CBIndex::c_18, 1, data_format);  // exp_avg_sq_out
+    add_cb(CBIndex::c_19, 1, data_format);  // max_exp_avg_sq_out (optional)
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
 
-    std::vector<uint32_t> reader_compile_time_args = {};
+    KernelDescriptor::CompileTimeArgs reader_compile_time_args = {};
     TensorAccessorArgs(*param_in.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(*grad.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(*exp_avg_in.buffer()).append_to(reader_compile_time_args);
@@ -103,7 +113,7 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
         TensorAccessorArgs(*max_exp_avg_sq_in.value().buffer()).append_to(reader_compile_time_args);
     }
 
-    std::vector<uint32_t> writer_compile_time_args = {};
+    KernelDescriptor::CompileTimeArgs writer_compile_time_args = {};
     TensorAccessorArgs(*param_out.buffer()).append_to(writer_compile_time_args);
     TensorAccessorArgs(*exp_avg_out.buffer()).append_to(writer_compile_time_args);
     TensorAccessorArgs(*exp_avg_sq_out.buffer()).append_to(writer_compile_time_args);
@@ -111,63 +121,81 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
         TensorAccessorArgs(*max_exp_avg_sq_out.value().buffer()).append_to(writer_compile_time_args);
     }
 
-    const auto* const reader_kernel_file =
-        "ttnn/cpp/ttnn/operations/moreh/moreh_adam/device/kernels/"
-        "reader_moreh_adam.cpp";
-    const auto* const writer_kernel_file =
-        "ttnn/cpp/ttnn/operations/moreh/moreh_adam/device/kernels/"
-        "writer_moreh_adam.cpp";
-
-    std::map<std::string, std::string> data_movement_defines{};
+    KernelDescriptor::Defines data_movement_defines{};
     if (amsgrad) {
-        data_movement_defines["AMSGRAD"] = "1";
+        data_movement_defines.emplace_back("AMSGRAD", "1");
     }
     if (fp32_dest_acc_en) {
-        data_movement_defines["FP32_DEST_ACC_EN"] = "1";
+        data_movement_defines.emplace_back("FP32_DEST_ACC_EN", "1");
     }
-    const auto reader_kernel_id =
-        CreateReadKernel(program, reader_kernel_file, all_cores, reader_compile_time_args, data_movement_defines);
-    const auto writer_kernel_id =
-        CreateWriteKernel(program, writer_kernel_file, all_cores, writer_compile_time_args, data_movement_defines);
+
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source =
+        "ttnn/cpp/ttnn/operations/moreh/moreh_adam/device/kernels/"
+        "reader_moreh_adam.cpp";
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = all_cores;
+    reader_desc.compile_time_args = std::move(reader_compile_time_args);
+    reader_desc.defines = data_movement_defines;
+    reader_desc.config = ReaderConfigDescriptor{};
+
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source =
+        "ttnn/cpp/ttnn/operations/moreh/moreh_adam/device/kernels/"
+        "writer_moreh_adam.cpp";
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = all_cores;
+    writer_desc.compile_time_args = std::move(writer_compile_time_args);
+    writer_desc.defines = data_movement_defines;
+    writer_desc.config = WriterConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    std::map<std::string, std::string> compute_defines{};
+    KernelDescriptor::Defines compute_defines{};
     if (amsgrad) {
-        compute_defines["AMSGRAD"] = "1";
+        compute_defines.emplace_back("AMSGRAD", "1");
     }
 
     if (fp32_dest_acc_en) {
-        compute_defines["FP32_DEST_ACC_EN"] = "1";
+        compute_defines.emplace_back("FP32_DEST_ACC_EN", "1");
     }
-
-    const std::vector<uint32_t> compute_args_group_1{num_tiles_per_core_group_1};
 
     const auto* const compute_kernel_file =
         "ttnn/cpp/ttnn/operations/moreh/moreh_adam/device/kernels/"
         "moreh_adam.cpp";
 
-    auto compute_kernel_1_id = CreateComputeKernel(
-        program,
-        compute_kernel_file,
-        {core_group_1, num_tiles_per_core_group_1, compute_args_group_1},
-        compute_defines,
-        math_fidelity,
-        fp32_dest_acc_en,
-        math_approx_mode);
-    KernelHandle compute_kernel_2_id = -1;
-    if (!core_group_2.ranges().empty()) {
-        const std::vector<uint32_t> compute_args_group_2{num_tiles_per_core_group_2};
+    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
 
-        compute_kernel_2_id = CreateComputeKernel(
-            program,
-            compute_kernel_file,
-            {core_group_2, num_tiles_per_core_group_2, compute_args_group_2},
-            compute_defines,
-            math_fidelity,
-            fp32_dest_acc_en,
-            math_approx_mode);
+    KernelDescriptor compute_desc_1;
+    compute_desc_1.kernel_source = compute_kernel_file;
+    compute_desc_1.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_desc_1.core_ranges = core_group_1;
+    compute_desc_1.compile_time_args = {num_tiles_per_core_group_1};
+    compute_desc_1.defines = compute_defines;
+    compute_desc_1.config = ComputeConfigDescriptor{
+        .math_fidelity = math_fidelity,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = unpack_to_dest_mode,
+        .math_approx_mode = math_approx_mode,
+    };
+
+    KernelDescriptor compute_desc_2;
+    bool has_core_group_2 = !core_group_2.ranges().empty();
+    if (has_core_group_2) {
+        compute_desc_2.kernel_source = compute_kernel_file;
+        compute_desc_2.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        compute_desc_2.core_ranges = core_group_2;
+        compute_desc_2.compile_time_args = {num_tiles_per_core_group_2};
+        compute_desc_2.defines = compute_defines;
+        compute_desc_2.config = ComputeConfigDescriptor{
+            .math_fidelity = math_fidelity,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .dst_full_sync_en = dst_full_sync_en,
+            .unpack_to_dest_mode = unpack_to_dest_mode,
+            .math_approx_mode = math_approx_mode,
+        };
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -185,15 +213,11 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
     const auto exp_avg_sq_out_addr = exp_avg_sq_out.buffer()->address();
     const auto max_exp_avg_sq_out_addr = max_exp_avg_sq_out.has_value() ? max_exp_avg_sq_out->buffer()->address() : 0;
 
-    union {
-        float f;
-        uint32_t u;
-    } f2u_lr{}, f2u_beta1{}, f2u_beta2{}, f2u_eps{}, f2u_weight_decay{};
-    f2u_lr.f = lr;
-    f2u_beta1.f = beta1;
-    f2u_beta2.f = beta2;
-    f2u_eps.f = eps;
-    f2u_weight_decay.f = weight_decay;
+    const uint32_t u_lr = std::bit_cast<uint32_t>(lr);
+    const uint32_t u_beta1 = std::bit_cast<uint32_t>(beta1);
+    const uint32_t u_beta2 = std::bit_cast<uint32_t>(beta2);
+    const uint32_t u_eps = std::bit_cast<uint32_t>(eps);
+    const uint32_t u_weight_decay = std::bit_cast<uint32_t>(weight_decay);
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
@@ -207,36 +231,38 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
             TT_THROW("Core not in specified core ranges.");
         }
 
-        const std::vector<uint32_t> reader_runtime_args{
-            param_in_addr,
-            grad_addr,
-            exp_avg_in_addr,
-            exp_avg_sq_in_addr,
-            max_exp_avg_sq_in_addr,
-            f2u_lr.u,
-            f2u_beta1.u,
-            f2u_beta2.u,
-            f2u_eps.u,
-            f2u_weight_decay.u,
-            step,
-            static_cast<uint32_t>(amsgrad),
-            num_tiles_per_core,
-            tile_offset};
-        tt::tt_metal::SetRuntimeArgs(program, reader_kernel_id, core, reader_runtime_args);
+        reader_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                param_in_addr,
+                grad_addr,
+                exp_avg_in_addr,
+                exp_avg_sq_in_addr,
+                max_exp_avg_sq_in_addr,
+                u_lr,
+                u_beta1,
+                u_beta2,
+                u_eps,
+                u_weight_decay,
+                step,
+                static_cast<uint32_t>(amsgrad),
+                num_tiles_per_core,
+                tile_offset});
 
-        const std::vector<uint32_t> writer_runtime_args{
-            param_out_addr,
-            exp_avg_out_addr,
-            exp_avg_sq_out_addr,
-            max_exp_avg_sq_out_addr,
-            num_tiles_per_core,
-            tile_offset};
-        tt::tt_metal::SetRuntimeArgs(program, writer_kernel_id, core, writer_runtime_args);
+        writer_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                param_out_addr,
+                exp_avg_out_addr,
+                exp_avg_sq_out_addr,
+                max_exp_avg_sq_out_addr,
+                num_tiles_per_core,
+                tile_offset});
 
         if (core_group_1.contains(core)) {
-            tt::tt_metal::SetRuntimeArgs(program, compute_kernel_1_id, core, {step});
+            compute_desc_1.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{step});
         } else if (core_group_2.contains(core)) {
-            tt::tt_metal::SetRuntimeArgs(program, compute_kernel_2_id, core, {step});
+            compute_desc_2.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{step});
         } else {
             TT_THROW("Core not in specified core ranges.");
         }
@@ -244,87 +270,13 @@ MorehAdamOperation::ProgramFactory::cached_program_t MorehAdamOperation::Program
         tile_offset += num_tiles_per_core;
     }
 
-    return {
-        std::move(program),
-        {reader_kernel_id,
-         writer_kernel_id,
-         compute_kernel_1_id,
-         compute_kernel_2_id,
-         core_group_1,
-         core_group_2,
-         num_cores,
-         num_cores_y}};
-}
-
-void MorehAdamOperation::ProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto& program = cached_program.program;
-    auto& reader_kernel_id = cached_program.shared_variables.unary_reader_kernel_id;
-    auto& writer_kernel_id = cached_program.shared_variables.unary_writer_kernel_id;
-    auto& compute_kernel_1_id = cached_program.shared_variables.compute_kernel_group1_id;
-    auto& compute_kernel_2_id = cached_program.shared_variables.compute_kernel_group2_id;
-
-    auto* param_in_buffer = tensor_args.param_in.buffer();
-    auto* grad_buffer = tensor_args.grad.buffer();
-    auto* exp_avg_in_buffer = tensor_args.exp_avg_in.buffer();
-    auto* exp_avg_sq_in_buffer = tensor_args.exp_avg_sq_in.buffer();
-    auto* max_exp_avg_sq_in_buffer =
-        tensor_args.max_exp_avg_sq_in.has_value() ? tensor_args.max_exp_avg_sq_in->buffer() : nullptr;
-
-    auto* param_out_buffer = tensor_return_value.at(0)->buffer();
-    auto* exp_avg_out_buffer = tensor_return_value.at(1)->buffer();
-    auto* exp_avg_sq_out_buffer = tensor_return_value.at(2)->buffer();
-    auto* max_exp_avg_sq_out_buffer = operation_attributes.amsgrad ? tensor_return_value.at(3)->buffer() : nullptr;
-
-    auto& core_group_1 = cached_program.shared_variables.core_group_1;
-    auto& core_group_2 = cached_program.shared_variables.core_group_2;
-
-    auto num_cores = cached_program.shared_variables.num_cores;
-    auto num_cores_y = cached_program.shared_variables.num_cores_y;
-
-    union {
-        float f;
-        uint32_t u;
-    } f2u_lr{};
-
-    f2u_lr.f = operation_attributes.lr;
-
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        {
-            auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-            runtime_args[0] = param_in_buffer->address();
-            runtime_args[1] = grad_buffer->address();
-            runtime_args[2] = exp_avg_in_buffer->address();
-            runtime_args[3] = exp_avg_sq_in_buffer->address();
-            if (max_exp_avg_sq_in_buffer != nullptr) {
-                runtime_args[4] = max_exp_avg_sq_in_buffer->address();
-            }
-            runtime_args[5] = f2u_lr.u;
-            runtime_args[10] = operation_attributes.step;
-        }
-
-        {
-            auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
-            runtime_args[0] = param_out_buffer->address();
-            runtime_args[1] = exp_avg_out_buffer->address();
-            runtime_args[2] = exp_avg_sq_out_buffer->address();
-            if (max_exp_avg_sq_out_buffer != nullptr) {
-                runtime_args[3] = max_exp_avg_sq_out_buffer->address();
-            }
-        }
-        {
-            if (core_group_1.contains(core)) {
-                tt::tt_metal::SetRuntimeArgs(program, compute_kernel_1_id, core, {operation_attributes.step});
-            } else if (core_group_2.contains(core)) {
-                tt::tt_metal::SetRuntimeArgs(program, compute_kernel_2_id, core, {operation_attributes.step});
-            } else {
-                TT_THROW("Core not in specified core ranges.");
-            }
-        }
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc_1));
+    if (has_core_group_2) {
+        desc.kernels.push_back(std::move(compute_desc_2));
     }
+
+    return desc;
 }
 }  // namespace ttnn::operations::moreh::moreh_adam

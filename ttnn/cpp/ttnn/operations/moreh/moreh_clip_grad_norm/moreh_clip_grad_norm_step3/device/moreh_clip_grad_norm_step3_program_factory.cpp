@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <bit>
 #include <vector>
 
 #include "moreh_clip_grad_norm_step3_device_operation.hpp"
@@ -14,26 +13,19 @@
 
 namespace ttnn::operations::moreh::moreh_clip_grad_norm_step3 {
 
-std::tuple<uint32_t, float, bool> get_p_decimal_p_is_negative(float ord) {
-    auto p = std::floor(ord);
-    auto fractional_part = ord - p;
-    const bool p_is_negative = p < 0.0f;
-    uint32_t integer_part = static_cast<uint32_t>(std::abs(p));
-    return std::make_tuple(integer_part, fractional_part, p_is_negative);
-}
-
-MorehClipGradNormStep3Operation::ProgramFactory::cached_program_t
-MorehClipGradNormStep3Operation::ProgramFactory::create(
+tt::tt_metal::ProgramDescriptor MorehClipGradNormStep3Operation::ProgramFactory::create_descriptor(
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& inputs) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
     const auto& clip_coef_clamped = tensor_args.clip_coef_clamped;
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
     auto* device = inputs.at(0).device();
-    auto program = CreateProgram();
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
@@ -68,15 +60,23 @@ MorehClipGradNormStep3Operation::ProgramFactory::create(
 
     const auto cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(inputs.at(0).dtype());
 
-    CreateCircularBuffer(
-        program,
-        core_group_1,
-        cb_data_format,
-        {
-            {tt::CBIndex::c_0, in0_t},    // input(inplace)
-            {tt::CBIndex::c_1, in1_t},    // clip_coef_clamped
-            {tt::CBIndex::c_16, out0_t},  // output(inplace)
+    ProgramDescriptor desc;
+
+    auto add_cb = [&](uint8_t buffer_index, uint32_t num_tiles_for_cb) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_tiles_for_cb * tile_size(cb_data_format),
+            .core_ranges = core_group_1,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = buffer_index,
+                .data_format = cb_data_format,
+                .page_size = tile_size(cb_data_format),
+            }}},
         });
+    };
+
+    add_cb(static_cast<uint8_t>(CBIndex::c_0), in0_t);    // input(inplace)
+    add_cb(static_cast<uint8_t>(CBIndex::c_1), in1_t);    // clip_coef_clamped
+    add_cb(static_cast<uint8_t>(CBIndex::c_16), out0_t);  // output(inplace)
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
@@ -88,13 +88,26 @@ MorehClipGradNormStep3Operation::ProgramFactory::create(
         "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_step3/device/kernels/"
         "writer_moreh_clip_grad_norm_step3.cpp";
 
-    std::vector<uint32_t> reader_ct_args = {};
+    KernelDescriptor::CompileTimeArgs reader_ct_args;
     TensorAccessorArgs(*inputs.at(0).buffer()).append_to(reader_ct_args);
     TensorAccessorArgs(*clip_coef_clamped.buffer()).append_to(reader_ct_args);
-    const auto reader_kernel_id = CreateReadKernel(program, reader_kernel_file, core_group_1, reader_ct_args);
-    std::vector<uint32_t> writer_ct_args = {};
+
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source = reader_kernel_file;
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = core_group_1;
+    reader_desc.compile_time_args = std::move(reader_ct_args);
+    reader_desc.config = ReaderConfigDescriptor{};
+
+    KernelDescriptor::CompileTimeArgs writer_ct_args;
     TensorAccessorArgs(*inputs.at(0).buffer()).append_to(writer_ct_args);
-    const auto writer_kernel_id = CreateWriteKernel(program, writer_kernel_file, core_group_1, writer_ct_args);
+
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source = writer_kernel_file;
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = core_group_1;
+    writer_desc.compile_time_args = std::move(writer_ct_args);
+    writer_desc.config = WriterConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
@@ -103,8 +116,11 @@ MorehClipGradNormStep3Operation::ProgramFactory::create(
         "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_step3/device/kernels/"
         "moreh_clip_grad_norm_step3_kernel.cpp";
 
-    const auto compute_kernel_id =
-        CreateComputeKernel(program, compute_kernel_file, {core_group_1, num_inputs_per_core_group_1});
+    KernelDescriptor compute_desc;
+    compute_desc.kernel_source = compute_kernel_file;
+    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_desc.core_ranges = core_group_1;
+    compute_desc.config = ComputeConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
@@ -119,49 +135,21 @@ MorehClipGradNormStep3Operation::ProgramFactory::create(
         const auto num_tiles = static_cast<uint32_t>(input.physical_volume()) / tt::constants::TILE_HW;
 
         // reader
-        const std::array reader_runtime_args{input_addr, clip_coef_clamped_addr, num_tiles};
-        SetRuntimeArgs(program, reader_kernel_id, core, reader_runtime_args);
+        reader_desc.runtime_args.emplace_back(
+            core, KernelDescriptor::CoreRuntimeArgs{input_addr, clip_coef_clamped_addr, num_tiles});
 
         // writer
-        const std::array writer_runtime_args{input_addr, num_tiles};
-        SetRuntimeArgs(program, writer_kernel_id, core, writer_runtime_args);
+        writer_desc.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{input_addr, num_tiles});
 
         // compute
-        const std::array compute_runtime_args{num_tiles};
-        SetRuntimeArgs(program, compute_kernel_id, core, compute_runtime_args);
+        compute_desc.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{num_tiles});
     }
 
-    return {std::move(program), {reader_kernel_id, writer_kernel_id, num_cores_to_be_used, num_cores_y}};
-}
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc));
 
-void MorehClipGradNormStep3Operation::ProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& /*operation_attributes*/,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& inputs) {
-    auto& program = cached_program.program;
-    auto& reader_kernel_id = cached_program.shared_variables.reader_kernel_id;
-    auto& writer_kernel_id = cached_program.shared_variables.writer_kernel_id;
-    auto num_cores_to_be_used = cached_program.shared_variables.num_cores_to_be_used;
-    auto num_cores_y = cached_program.shared_variables.num_cores_y;
-
-    auto* clip_coef_clamped_buffer = tensor_args.clip_coef_clamped.buffer();
-    const auto clip_coef_clamped_address = clip_coef_clamped_buffer->address();
-
-    for (uint32_t i = 0; i < num_cores_to_be_used; ++i) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
-
-        {
-            auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-            runtime_args[0] = inputs.at(i).buffer()->address();
-            runtime_args[1] = clip_coef_clamped_address;
-        }
-
-        {
-            auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
-            runtime_args[0] = inputs.at(i).buffer()->address();
-        }
-    }
+    return desc;
 }
 
 }  // namespace ttnn::operations::moreh::moreh_clip_grad_norm_step3

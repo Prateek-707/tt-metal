@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <bit>
 #include <vector>
 
 #include "moreh_sgd_device_operation.hpp"
@@ -11,17 +12,20 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 namespace ttnn::operations::moreh::moreh_sgd {
-MorehSgdOperation::ProgramFactory::cached_program_t MorehSgdOperation::ProgramFactory::create(
+
+tt::tt_metal::ProgramDescriptor MorehSgdOperation::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output_tensor) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
     const auto& param_in = tensor_args.param_in;
     const auto& grad = tensor_args.grad;
     const std::optional<Tensor>& momentum_buffer_in = tensor_args.momentum_buffer_in;
 
-    auto& output_tensors = output_tensor;
-    auto& param_out = output_tensors.at(0).value();
-    auto& momentum_buffer_out = output_tensors.at(1);
+    auto& param_out = output_tensor.at(0).value();
+    auto& momentum_buffer_out = output_tensor.at(1);
 
     auto lr = operation_attributes.lr;
     auto momentum = operation_attributes.momentum;
@@ -40,8 +44,6 @@ MorehSgdOperation::ProgramFactory::cached_program_t MorehSgdOperation::ProgramFa
     auto Wt = W / tt::constants::TILE_WIDTH;
 
     bool has_momentum_buffer_out = momentum_buffer_out.has_value();
-
-    Program program{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Device Setup
@@ -63,69 +65,78 @@ MorehSgdOperation::ProgramFactory::cached_program_t MorehSgdOperation::ProgramFa
     ////////////////////////////////////////////////////////////////////////////
     auto data_format = tt::tt_metal::datatype_to_dataformat_converter(param_in.dtype());
     auto intermed_cb_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : data_format;
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        data_format,
-        {
-            {tt::CBIndex::c_0, 2},   // param_in
-            {tt::CBIndex::c_1, 2},   // grad
-            {tt::CBIndex::c_2, 2},   // momentum_in
-            {tt::CBIndex::c_16, 2},  // param_out
-            {tt::CBIndex::c_17, 2},  // momentum_out
 
-            {tt::CBIndex::c_24, 5, intermed_cb_format},  // cb_scalar_args (lr, momentum, dampening, weight_decay, one)
-            {tt::CBIndex::c_25, 1, intermed_cb_format},  //
-            {tt::CBIndex::c_26, 1, intermed_cb_format},  //
-            {tt::CBIndex::c_27, 1, intermed_cb_format},  //
-            {tt::CBIndex::c_28, 1, intermed_cb_format},  //
+    ProgramDescriptor desc;
+
+    auto add_cb = [&](CBIndex cb_id, uint32_t num_tiles, tt::DataFormat fmt) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_tiles * tile_size(fmt),
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_id),
+                .data_format = fmt,
+                .page_size = tile_size(fmt),
+            }}},
         });
+    };
+
+    add_cb(CBIndex::c_0, 2, data_format);   // param_in
+    add_cb(CBIndex::c_1, 2, data_format);   // grad
+    add_cb(CBIndex::c_2, 2, data_format);   // momentum_in
+    add_cb(CBIndex::c_16, 2, data_format);  // param_out
+    add_cb(CBIndex::c_17, 2, data_format);  // momentum_out
+
+    add_cb(CBIndex::c_24, 5, intermed_cb_format);  // cb_scalar_args (lr, momentum, dampening, weight_decay, one)
+    add_cb(CBIndex::c_25, 1, intermed_cb_format);  //
+    add_cb(CBIndex::c_26, 1, intermed_cb_format);  //
+    add_cb(CBIndex::c_27, 1, intermed_cb_format);  //
+    add_cb(CBIndex::c_28, 1, intermed_cb_format);  //
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Kernels defines
     ////////////////////////////////////////////////////////////////////////////
-    std::map<std::string, std::string> reader_defines;
-    std::map<std::string, std::string> writer_defines;
-    std::map<std::string, std::string> compute_defines;
+    KernelDescriptor::Defines reader_defines;
+    KernelDescriptor::Defines writer_defines;
+    KernelDescriptor::Defines compute_defines;
 
     if (weight_decay != 0) {
-        reader_defines["WEIGHT_DECAY"] = "1";
-        compute_defines["WEIGHT_DECAY"] = "1";
+        reader_defines.emplace_back("WEIGHT_DECAY", "1");
+        compute_defines.emplace_back("WEIGHT_DECAY", "1");
     }
 
     if (momentum != 0) {
-        reader_defines["MOMENTUM"] = "1";
-        compute_defines["MOMENTUM"] = "1";
-        writer_defines["MOMENTUM"] = "1";
+        reader_defines.emplace_back("MOMENTUM", "1");
+        compute_defines.emplace_back("MOMENTUM", "1");
+        writer_defines.emplace_back("MOMENTUM", "1");
     }
 
     if (momentum_initialized) {
-        reader_defines["MOMENTUM_INITIALIZED"] = "1";
-        compute_defines["MOMENTUM_INITIALIZED"] = "1";
+        reader_defines.emplace_back("MOMENTUM_INITIALIZED", "1");
+        compute_defines.emplace_back("MOMENTUM_INITIALIZED", "1");
     }
 
     if (nesterov) {
-        reader_defines["NESTEROV"] = "1";
-        compute_defines["NESTEROV"] = "1";
+        reader_defines.emplace_back("NESTEROV", "1");
+        compute_defines.emplace_back("NESTEROV", "1");
     }
 
     if (fp32_dest_acc_en) {
-        reader_defines["FP32_DEST_ACC_EN"] = "1";
-        compute_defines["FP32_DEST_ACC_EN"] = "1";
+        reader_defines.emplace_back("FP32_DEST_ACC_EN", "1");
+        compute_defines.emplace_back("FP32_DEST_ACC_EN", "1");
     }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
 
-    std::vector<uint32_t> reader_compile_time_args;
+    KernelDescriptor::CompileTimeArgs reader_compile_time_args;
     TensorAccessorArgs(*param_in.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(*grad.buffer()).append_to(reader_compile_time_args);
     if (momentum_buffer_in.has_value()) {
         TensorAccessorArgs(*momentum_buffer_in->buffer()).append_to(reader_compile_time_args);
     }
 
-    std::vector<uint32_t> writer_compile_time_args;
+    KernelDescriptor::CompileTimeArgs writer_compile_time_args;
     TensorAccessorArgs(*param_out.buffer()).append_to(writer_compile_time_args);
     if (has_momentum_buffer_out) {
         TensorAccessorArgs(*momentum_buffer_out->buffer()).append_to(writer_compile_time_args);
@@ -138,41 +149,74 @@ MorehSgdOperation::ProgramFactory::cached_program_t MorehSgdOperation::ProgramFa
         "ttnn/cpp/ttnn/operations/moreh/moreh_sgd/device/kernels/"
         "writer_moreh_sgd.cpp";
 
-    const auto reader_kernel_id =
-        CreateReadKernel(program, reader_kernel_file, all_cores, reader_compile_time_args, reader_defines);
-    const auto writer_kernel_id =
-        CreateWriteKernel(program, writer_kernel_file, all_cores, writer_compile_time_args, writer_defines);
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source = reader_kernel_file;
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = all_cores;
+    reader_desc.compile_time_args = std::move(reader_compile_time_args);
+    reader_desc.defines = std::move(reader_defines);
+    reader_desc.config = ReaderConfigDescriptor{};
+
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source = writer_kernel_file;
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = all_cores;
+    writer_desc.compile_time_args = std::move(writer_compile_time_args);
+    writer_desc.defines = std::move(writer_defines);
+    writer_desc.config = WriterConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const std::vector<uint32_t> compute_args_group_1{num_tiles_per_core_group_1};
-
     const auto* const compute_kernel_file =
         "ttnn/cpp/ttnn/operations/moreh/moreh_sgd/device/kernels/"
         "moreh_sgd.cpp";
 
-    auto compute_kernel_id = CreateComputeKernel(
-        program,
-        compute_kernel_file,
-        {
-            {core_group_1, num_tiles_per_core_group_1, {num_tiles_per_core_group_1}},
-            {core_group_2, num_tiles_per_core_group_2, {num_tiles_per_core_group_2}},
-        },
-        compute_defines,
-        math_fidelity,
-        fp32_dest_acc_en,
-        math_approx_mode);
+    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+
+    KernelDescriptor compute_desc_1;
+    compute_desc_1.kernel_source = compute_kernel_file;
+    compute_desc_1.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_desc_1.core_ranges = core_group_1;
+    compute_desc_1.compile_time_args = {num_tiles_per_core_group_1};
+    compute_desc_1.defines = compute_defines;
+    compute_desc_1.config = ComputeConfigDescriptor{
+        .math_fidelity = math_fidelity,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = unpack_to_dest_mode,
+        .math_approx_mode = math_approx_mode,
+    };
+
+    KernelDescriptor compute_desc_2;
+    bool has_core_group_2 = !core_group_2.ranges().empty();
+    if (has_core_group_2) {
+        compute_desc_2.kernel_source = compute_kernel_file;
+        compute_desc_2.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        compute_desc_2.core_ranges = core_group_2;
+        compute_desc_2.compile_time_args = {num_tiles_per_core_group_2};
+        compute_desc_2.defines = compute_defines;
+        compute_desc_2.config = ComputeConfigDescriptor{
+            .math_fidelity = math_fidelity,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .dst_full_sync_en = dst_full_sync_en,
+            .unpack_to_dest_mode = unpack_to_dest_mode,
+            .math_approx_mode = math_approx_mode,
+        };
+    }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
 
-    auto core_x_offset = 0;
-    auto core_y_offset = 0;
+    const uint32_t u_lr = std::bit_cast<uint32_t>(lr);
+    const uint32_t u_momentum = std::bit_cast<uint32_t>(momentum);
+    const uint32_t u_dampening = std::bit_cast<uint32_t>(dampening);
+    const uint32_t u_weight_decay = std::bit_cast<uint32_t>(weight_decay);
+    const uint32_t u_one = std::bit_cast<uint32_t>(1.0f);
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
-        CoreCoord core = {(i / core_h) + core_x_offset, (i % core_h) + core_y_offset};
+        CoreCoord core = {i / core_h, i % core_h};
         uint32_t num_tiles_per_core;
         if (core_group_1.contains(core)) {
             num_tiles_per_core = num_tiles_per_core_group_1;
@@ -182,88 +226,41 @@ MorehSgdOperation::ProgramFactory::cached_program_t MorehSgdOperation::ProgramFa
             TT_FATAL(false, "Core not in specified core ranges");
         }
 
-        union {
-            float f;
-            uint32_t u;
-        } u_lr{}, u_momentum{}, u_dampening{}, u_weight_decay{}, u_one{};
-        u_lr.f = lr;
-        u_momentum.f = momentum;
-        u_dampening.f = dampening;
-        u_weight_decay.f = weight_decay;
-        u_one.f = 1.0f;
+        reader_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                param_in.buffer()->address(),
+                grad.buffer()->address(),
+                momentum_buffer_in.has_value() ? momentum_buffer_in.value().buffer()->address() : 0,
+                num_tiles_per_core,
+                tile_offset,
+                u_lr,
+                u_momentum,
+                u_dampening,
+                u_weight_decay,
+                u_one,
+            });
 
-        std::vector<uint32_t> reader_args = {
-            param_in.buffer()->address(),
-            grad.buffer()->address(),
-            momentum_buffer_in.has_value() ? momentum_buffer_in.value().buffer()->address() : 0,
-            num_tiles_per_core,
-            tile_offset,
-            u_lr.u,
-            u_momentum.u,
-            u_dampening.u,
-            u_weight_decay.u,
-            u_one.u,
-        };
-
-        std::vector<uint32_t> writer_args = {
-            param_out.buffer()->address(),
-            momentum_buffer_out.has_value() ? momentum_buffer_out.value().buffer()->address() : 0,
-            num_tiles_per_core,
-            tile_offset,
-        };
-
-        SetRuntimeArgs(program, reader_kernel_id, core, reader_args);
-        SetRuntimeArgs(program, writer_kernel_id, core, writer_args);
+        writer_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                param_out.buffer()->address(),
+                momentum_buffer_out.has_value() ? momentum_buffer_out.value().buffer()->address() : 0,
+                num_tiles_per_core,
+                tile_offset,
+            });
 
         tile_offset += num_tiles_per_core;
     }
 
-    return {std::move(program), {reader_kernel_id, writer_kernel_id, num_cores, core_h, has_momentum_buffer_out}};
-}
-
-void MorehSgdOperation::ProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& /*operation_attributes*/,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto& program = cached_program.program;
-    auto& reader_kernel_id = cached_program.shared_variables.unary_reader_kernel_id;
-    auto& writer_kernel_id = cached_program.shared_variables.unary_writer_kernel_id;
-
-    auto* param_in_buffer = tensor_args.param_in.buffer();
-    auto* grad_buffer = tensor_args.grad.buffer();
-    auto* momentum_buffer_in_buffer =
-        tensor_args.momentum_buffer_in.has_value() ? tensor_args.momentum_buffer_in->buffer() : nullptr;
-
-    auto* param_out_buffer = tensor_return_value.at(0)->buffer();
-    auto* momentum_buffer_out_buffer = tensor_return_value.at(1)->buffer();
-
-    auto num_cores = cached_program.shared_variables.num_cores;
-    auto core_h = cached_program.shared_variables.core_h;
-    auto has_momentum_buffer_out = cached_program.shared_variables.has_momentum_buffer_out;
-
-    TT_ASSERT(has_momentum_buffer_out == false || tensor_return_value.size() == 2);
-
-    for (uint32_t core_i = 0; core_i < num_cores; core_i++) {
-        CoreCoord core = {core_i / core_h, core_i % core_h};
-
-        {
-            auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-            runtime_args[0] = param_in_buffer->address();
-            runtime_args[1] = grad_buffer->address();
-            if (tensor_args.momentum_buffer_in.has_value()) {
-                runtime_args[2] = momentum_buffer_in_buffer->address();
-                ;
-            }
-        }
-
-        {
-            auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
-            runtime_args[0] = param_out_buffer->address();
-            if (has_momentum_buffer_out) {
-                runtime_args[1] = momentum_buffer_out_buffer->address();
-            }
-        }
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc_1));
+    if (has_core_group_2) {
+        desc.kernels.push_back(std::move(compute_desc_2));
     }
+
+    return desc;
 }
+
 }  // namespace ttnn::operations::moreh::moreh_sgd
