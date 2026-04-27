@@ -1722,8 +1722,10 @@ TEST(PhysicalGroupingDescriptorSP3Tests, GetValidGroupingsForMGDs_TwoDifferentMG
     const auto valid_4x4 = pgd.get_valid_groupings_for_mgd(mgd_4x4, psd);
     const auto valid_dual = pgd.get_valid_groupings_for_mgd(mgd_dual, psd);
 
-    const std::vector<const MeshGraphDescriptor*> both = {&mgd_4x4, &mgd_dual};
-    const auto merged = pgd.get_valid_groupings_for_mgds(both, psd);
+    std::vector<MeshGraphDescriptor> mgds_both;
+    mgds_both.push_back(mgd_4x4);
+    mgds_both.push_back(mgd_dual);
+    const auto merged = pgd.get_valid_groupings_for_mgds(mgds_both, psd);
 
     // Per-MGD: both descriptors use mesh definition M0 (4×4 vs 2×4 device topology); ensure PGD matching found them.
     ASSERT_TRUE(valid_4x4.contains("MESH")) << "bh_galaxy_single_4x4_mesh: expect MESH groupings";

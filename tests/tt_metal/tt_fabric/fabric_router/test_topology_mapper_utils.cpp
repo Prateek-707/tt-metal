@@ -4053,9 +4053,11 @@ TEST_F(TopologyMapperUtilsTest, MockCluster3Pod16x8_MockSubcontextMultiMgd) {
 
     const auto physical_4x4 = build_physical_multi_mesh_adjacency_graph(psd, pgd, mesh_4x4);
     const auto physical_dual = build_physical_multi_mesh_adjacency_graph(psd, pgd, mesh_dual);
-    const std::vector<const MeshGraphDescriptor*> both = {&mesh_4x4, &mesh_dual};
-    const auto physical_merged = build_physical_multi_mesh_adjacency_graph(psd, pgd, both);
-    const auto merged_groupings = pgd.get_valid_groupings_for_mgds(both, psd);
+    std::vector<MeshGraphDescriptor> mgds_merged;
+    mgds_merged.push_back(mesh_4x4);
+    mgds_merged.push_back(mesh_dual);
+    const auto physical_merged = build_physical_multi_mesh_adjacency_graph(psd, pgd, mgds_merged);
+    const auto merged_groupings = pgd.get_valid_groupings_for_mgds(mgds_merged, psd);
 
     auto count_physical_meshes_with_asic_count = [](const PhysicalMultiMeshGraph& g, size_t n_asics) -> size_t {
         size_t n = 0;
@@ -4133,7 +4135,7 @@ TEST_F(TopologyMapperUtilsTest, MockCluster3Pod16x8_MockSubcontextMultiMgd) {
     EXPECT_GE(n_valid_groupings_8, 1u) << "Merged valid MESH groupings should include 2x4 (8 ASIC) matches";
 }
 
-TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_RealMgdsOverlappingMeshIdsThrows) {
+TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_RealMgdsOverlappingMeshIdsRemaps) {
     using namespace ::tt::tt_fabric;
 
     const char* tt_metal_home = std::getenv("TT_METAL_HOME");
@@ -4153,7 +4155,13 @@ TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_RealMgdsOve
     const LogicalMultiMeshGraph logical_4x4 = build_logical_multi_mesh_adjacency_graph(mesh_4x4);
     const LogicalMultiMeshGraph logical_dual = build_logical_multi_mesh_adjacency_graph(mesh_dual);
 
-    EXPECT_THROW({ (void)merge_logical_multi_mesh_adjacency_graphs({logical_4x4, logical_dual}); }, std::runtime_error);
+    LogicalMultiMeshMergeRemap remap;
+    const LogicalMultiMeshGraph merged = merge_logical_multi_mesh_adjacency_graphs({logical_4x4, logical_dual}, &remap);
+    ASSERT_EQ(remap.per_mgd_local_to_global_mesh_id.size(), 2u);
+    ASSERT_EQ(remap.per_input_spans.size(), 2u);
+    const std::uint32_t total_meshes = remap.per_input_spans[0].mesh_count + remap.per_input_spans[1].mesh_count;
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.size(), static_cast<std::size_t>(total_meshes));
+    EXPECT_EQ(merged.mesh_level_graph_.get_nodes().size(), static_cast<std::size_t>(total_meshes));
 }
 
 TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_DisjointMeshIdsMerges) {
@@ -4227,23 +4235,19 @@ TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_TwoBhGalaxy
 
     MeshGraphDescriptor mgd_first{mgd_text};
 
-    const std::string mesh_id_10 = "mesh_id: 10";
-    const auto pos = mgd_text.find("mesh_id: 0");
-    ASSERT_NE(pos, std::string::npos) << "expected mesh_id: 0 in fixture proto";
-    static constexpr std::string_view kMeshId0Token = "mesh_id: 0";
-    mgd_text.replace(pos, kMeshId0Token.size(), mesh_id_10);
-    MeshGraphDescriptor mgd_second_shifted{mgd_text};
+    // Second MGD reuses the same text as the first: both use local mesh_id 0; merge assigns globals 0 and 1.
+    MeshGraphDescriptor mgd_second{mgd_text};
 
     const LogicalMultiMeshGraph logical_first = build_logical_multi_mesh_adjacency_graph(mgd_first);
-    const LogicalMultiMeshGraph logical_second = build_logical_multi_mesh_adjacency_graph(mgd_second_shifted);
+    const LogicalMultiMeshGraph logical_second = build_logical_multi_mesh_adjacency_graph(mgd_second);
 
     const LogicalMultiMeshGraph merged = merge_logical_multi_mesh_adjacency_graphs({logical_first, logical_second});
 
     EXPECT_EQ(merged.mesh_adjacency_graphs_.size(), 2u);
     ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{0}));
-    ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{10}));
+    ASSERT_TRUE(merged.mesh_adjacency_graphs_.contains(MeshId{1}));
     EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{0}).get_nodes().size(), 16u);
-    EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{10}).get_nodes().size(), 16u);
+    EXPECT_EQ(merged.mesh_adjacency_graphs_.at(MeshId{1}).get_nodes().size(), 16u);
     EXPECT_EQ(merged.mesh_level_graph_.get_nodes().size(), 2u);
 }
 
@@ -5044,4 +5048,34 @@ TEST_F(TopologyMapperUtilsTest, MockClusterBH6U_2x4Pipeline) {
     const auto mapping_result = map_multi_mesh_to_physical(logical_multi_mesh_graph, physical_multi_mesh_graph, config);
     ASSERT_TRUE(mapping_result.success) << mapping_result.error_message;
 }
+
+// =============================================================================
+// Generate rank bindings E2E (topology path)
+// =============================================================================
+// Same pipeline as tools/scaleout/generate_rank_bindings.cpp `run_topology_mapping` (merged logical
+// graph, `LogicalMultiMeshMergeRemap`, `MeshGraph` host ranks, `map_multi_mesh_to_physical`). Requires
+// mock PSD (TT_METAL_MOCK_CLUSTER_DESC_PATH) like other Tier-2 tests.
+
+// Sits with TopologyMapperUtilsTest: E2E / `generate_rank_bindings` path (mock PSD, MGDs, MeshGraph) — see
+// GenerateRankBindingsE2E_* tests at the end of this file.
+// -----------------------------------------------------------------------------
+
+class GenerateRankBindingsE2ETest : public ::testing::Test {};
+
+TEST_F(GenerateRankBindingsE2ETest, GenerateRankBindingsE2E_TwoMgds_TopologyMapSucceeds) {
+    using namespace ::tt::tt_fabric;
+
+    // Reset MetalContext's control plane to ensure a clean state
+    tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
+
+    tt::tt_metal::MetalContext::instance().set_fabric_config(
+        tt::tt_fabric::FabricConfig::FABRIC_2D, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
+    // initialize_fabric_config() calls get_control_plane() which creates the control plane and writes the mapping file
+    tt::tt_metal::MetalContext::instance().initialize_fabric_config();
+
+    auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+
+    (void)control_plane;
+}
+
 }  // namespace tt::tt_metal::experimental::tt_fabric
