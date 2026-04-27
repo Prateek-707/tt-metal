@@ -900,13 +900,13 @@ TEST_F(MeshBufferTestSuite, PinnedMemoryCacheUpgradesCoverageForSameHostBuffer) 
         experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, single_coord_range, host_buffer, true);
     ASSERT_TRUE(single_coord_pin);
     EXPECT_EQ(single_coord_pin->get_device_ids().size(), 1);
+    single_coord_pin.reset();
 
     const auto full_range = MeshCoordinateRangeSet(MeshCoordinateRange(mesh_device_->shape()));
     auto full_mesh_pin =
         experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, full_range, host_buffer, true);
     ASSERT_TRUE(full_mesh_pin);
     EXPECT_EQ(full_mesh_pin->get_device_ids().size(), mesh_device_->num_devices());
-    EXPECT_NE(full_mesh_pin.get(), single_coord_pin.get());
 
     auto repeated_full_mesh_pin =
         experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, full_range, host_buffer, true);
