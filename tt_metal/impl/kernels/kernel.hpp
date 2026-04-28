@@ -456,11 +456,6 @@ private:
 
 namespace experimental::quasar {
 
-// Quasar compute "threaded" kernels (is_legacy_kernel == false) share one JIT
-// ELF per TRISC lane index (QuasarComputeProcessor enum % 4) across all reserved
-// NEOs for that lane, analogous to shared DM binaries. Legacy mode keeps one
-// binary per reserved processor with per-NEO global slices in the linker.
-
 static constexpr uint32_t QUASAR_NUM_COMPUTE_PROCESSORS_PER_TENSIX_ENGINE = 4;
 
 enum class QuasarComputeProcessor : uint8_t {
@@ -587,7 +582,7 @@ public:
             "per Tensix engine must match number of compute cores per cluster that have been reserved");
         TT_FATAL(
             std::is_sorted(compute_processors_.begin(), compute_processors_.end()), "Compute cores must be ordered");
-        this->init_compute_lane_binary_groups();
+        this->init_trisc_binary_groups();
     }
 
     ~QuasarComputeKernel() override = default;
@@ -615,12 +610,12 @@ public:
 private:
     const QuasarComputeConfig config_;
     const std::vector<QuasarComputeProcessor> compute_processors_;
-    // Each inner vector is one JIT binary: legacy mode uses singletons in
-    // processor order; shared mode groups processors with the same lane index
+    // Each inner vector is one JIT binary: shared mode groups processors
+    // with the same trisc index
     // (uint8_t(processor) % QUASAR_NUM_COMPUTE_PROCESSORS_PER_TENSIX_ENGINE).
-    std::vector<std::vector<QuasarComputeProcessor>> compute_lane_binary_groups_;
+    std::vector<std::vector<QuasarComputeProcessor>> trisc_binary_groups_;
 
-    void init_compute_lane_binary_groups();
+    void init_trisc_binary_groups();
 
     uint8_t expected_num_binaries() const override;
 
