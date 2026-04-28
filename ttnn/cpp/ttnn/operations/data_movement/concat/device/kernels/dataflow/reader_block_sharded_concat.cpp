@@ -1,8 +1,9 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
+#include "experimental/circular_buffer.h"
 
 // Generic block-sharded concat kernel.
 // Processes a list of transfer descriptors, each describing a cross-core or local
@@ -12,10 +13,11 @@
 // with independent source and destination strides.
 
 void kernel_main() {
-    constexpr uint32_t output_cb = get_compile_time_arg_val(0);
+    constexpr uint32_t output_cb_id = get_compile_time_arg_val(0);
     constexpr uint32_t num_transfers = get_compile_time_arg_val(1);
 
-    uint32_t dst_base = get_write_ptr(output_cb);
+    experimental::CircularBuffer output_cb(output_cb_id);
+    uint32_t dst_base = output_cb.get_write_ptr();
     uint32_t arg_idx = 0;
 
     for (uint32_t t = 0; t < num_transfers; t++) {
