@@ -157,7 +157,7 @@ jobs:
           config: |
             {
               "model": "anthropic/claude-sonnet-4-5-20250929",
-              "workspace": "${{ github.workspace }}/docker-job",
+              "workspace": "$GITHUB_WORKSPACE/docker-job",
               "job_summary": {
                 "log_dirs": ["generated/test_logs"],
                 "output_dir": "generated/ai_summaries"

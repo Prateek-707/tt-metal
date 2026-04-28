@@ -472,7 +472,7 @@ jobs:
           config: |
             {
               "model": "anthropic/claude-sonnet-4-5-20250929",
-              "workspace": "${{ github.workspace }}",
+              "workspace": "$GITHUB_WORKSPACE",
               "run_summary": {
                 "summary_dir": "ai_job_summaries",
                 "output_dir": "ai_run_summaries"
