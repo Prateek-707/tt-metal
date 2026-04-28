@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+#include <ttnn/operations/experimental/conv3d/device/kernels/conv3d_gather_tuning.hpp>
 
 // Pre-zero CB pages via NOC DMA from MEM_ZEROS so tile-alignment padding is zero.
 // Uses MEM_ZEROS_SIZE-aligned transactions (same pattern as zero_out_tiles in conv_reader_common.hpp).
@@ -244,10 +245,13 @@ void shift_retained_w_columns(
 // bounds NoC outstanding reads to N_TRIDS and replaces the single trailing barrier with
 // per-trid waits so later reads continue while earlier ones drain.
 //
-// Small bursts (`total_reads_estimate < 2 * N_TRIDS`) take a fast path: issue all reads
-// untagged + single trailing global barrier (the original behavior).  In that regime the
-// ring overhead would dominate.  trid is reset to 0 before returning so callers (vol2col
-// uses untagged reads) see clean cmd_buf state.
+// Per-call fast path: when this gather call has fewer than `kGatherFastPathReadCutoff`
+// reads it issues untagged + single trailing barrier (the original behavior).  In that
+// regime the ring overhead would dominate.  Note this is independent from the host gate:
+// the host decides whether N_TRIDS is non-zero for the whole shape; this decides whether
+// any individual call (e.g. a small slice along the h boundary) skips the ring locally.
+// trid is reset to 0 before returning so callers using untagged reads see clean cmd_buf
+// state.
 template <
     uint32_t C_in_block_bytes,
     bool is_padding_zeros,
@@ -259,7 +263,7 @@ template <
     uint32_t H_in_W_in,
     uint32_t in_row_size_bytes,
     bool check_padding,
-    uint32_t N_TRIDS = 4,
+    uint32_t N_TRIDS,
     typename Reader,
     typename ShardCB>
 void gather_rows_to_shard(
@@ -279,8 +283,11 @@ void gather_rows_to_shard(
     // N_TRIDS == 0 is a compile-time sentinel: the host-side classifier disabled the trid
     // ring for this shape (compute-bound regime — see conv3d_program_factory.cpp).  In that
     // case all ring code is constexpr-elided and the function reduces to issue-all + single
-    // trailing barrier.
-    static_assert(N_TRIDS <= 8, "N_TRIDS out of range (max 8)");
+    // trailing barrier.  When non-zero, N_TRIDS is always conv3d_gather_tuning::
+    // kGatherTridDepth (the host wires this in); the upper bound matches the underlying NoC
+    // trid-id range.
+    static_assert(N_TRIDS == 0 || N_TRIDS == conv3d_gather_tuning::kGatherTridDepth);
+    static_assert(conv3d_gather_tuning::kGatherTridDepth <= 8, "trid id range exceeded");
     auto trid_for = [](uint32_t i) -> uint32_t {
         if constexpr (N_TRIDS == 0) {
             return 0;  // unused
@@ -288,8 +295,11 @@ void gather_rows_to_shard(
             return (i % N_TRIDS) + 1;
         }
     };
+    // Per-call fast path: if this call won't fill at least two ring cycles, the
+    // post-loop drain of N_TRIDS barriers is wasted.  Floor at 2 * N_TRIDS reads.
+    constexpr uint32_t kGatherFastPathReadCutoff = 2 * N_TRIDS;
     const uint32_t total_reads_estimate = T_shard_cur * (h_end - h_start) * w_count;
-    [[maybe_unused]] const bool use_ring = (N_TRIDS != 0) && (total_reads_estimate >= 2 * N_TRIDS);
+    [[maybe_unused]] const bool use_ring = (N_TRIDS != 0) && (total_reads_estimate >= kGatherFastPathReadCutoff);
     [[maybe_unused]] uint32_t issued = 0;
     for (uint32_t t_local = 0; t_local < T_shard_cur; t_local++) {
         const int32_t t_in = t_shard_start + static_cast<int32_t>(t_local);
@@ -387,9 +397,11 @@ void gather_rows_to_shard(
             // don't get accounted against a stale per-trid counter.
             experimental::set_read_trid(noc, 0);
         } else {
+            // Small-burst fallback: ring code never set a trid this call, so no reset needed.
             noc.async_read_barrier();
         }
     } else {
+        // Host-disabled: ring code is fully constexpr-elided, trid was never touched.
         noc.async_read_barrier();
     }
 }

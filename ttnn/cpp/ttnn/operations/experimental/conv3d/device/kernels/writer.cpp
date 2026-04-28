@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/constants.hpp>
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "experimental/noc_semaphore.h"
 #include "ttnn/cpp/ttnn/operations/experimental/conv3d/device/kernels/conv3d_weight_share.hpp"
@@ -228,8 +229,10 @@ void kernel_main() {
                 } else if constexpr (enable_weight_mcast) {
                     cb_weight.reserve_back(weight_tiles);
                     if (weight_mcast_role == WeightMcastRole::McastSender) {
-                        // Sender: DRAM read + hardware multicast over the bbox (INCLUDE_SRC
-                        // loopback so the sender's own L1 ends up consistent with receivers).
+                        // Sender: DRAM read into local L1, then hardware multicast over the
+                        // bbox. The mcast call below uses EXCLUDE_SRC; sender keeps the
+                        // DRAM-read copy in cb_weight so it doesn't need to receive its own
+                        // multicast.
                         uint32_t weight_write_offset = 0;
                         for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
                             for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
@@ -246,9 +249,8 @@ void kernel_main() {
                         noc.async_read_barrier();
 
                         // mcast_num_dests is the number of receivers (= number of acks expected
-                        // = num_dests passed to EXCLUDE_SRC mcast API). Host computes this:
-                        //  - sender inside bbox  → mcast_num_dests = bbox_cores - 1
-                        //  - sender outside bbox → mcast_num_dests = bbox_cores
+                        // = num_dests passed to EXCLUDE_SRC mcast API). Host always places the
+                        // sender inside the bbox, so mcast_num_dests = bbox_cores - 1.
                         weights_mcast_sender_sem.wait(mcast_num_dests);
                         weights_mcast_sender_sem.set(0);
 
@@ -326,6 +328,12 @@ void kernel_main() {
                     }
                 }
 
+                // Outer-loop component of is_last_iter; the spatial t/h/w terms are folded
+                // in below. Hoisted out of the spatial loop because none of these change
+                // between t/h/w iterations within a single (batch, c_in_block, c_out_block).
+                const bool is_last_outer_iter =
+                    (batch_idx + 1 == N) && (c_in_block + 1 == c_in_block_end) && (c_out_block + 1 == c_out_block_end);
+
                 // Write output for assigned ranges
                 for (uint32_t t_block = t_out_start; t_block < t_out_end; t_block += T_block_size) {
                     const uint32_t t_block_end = std::min(t_block + T_block_size, t_out_end);
@@ -398,17 +406,30 @@ void kernel_main() {
                                 // single barrier + single pop_front at iter end keeps the L1
                                 // source pinned across the whole burst.
                                 //
-                                // Posted writes for all iters except the last one of this
-                                // core's work: no per-write ack RTT, departure-flush is enough
-                                // to release cb_out's L1. Same-VC unicast guarantees in-order
-                                // delivery, so when the last iter's NON-posted barrier returns
-                                // (end-of-kernel async_write_barrier), all earlier posted
-                                // writes on the same VC have committed at the destination too.
-                                const bool is_last_iter =
-                                    (batch_idx + 1 == N) && (c_in_block + 1 == c_in_block_end) &&
-                                    (c_out_block + 1 == c_out_block_end) && (t_block + T_block_size >= t_out_end) &&
-                                    (h_block + H_block_size >= h_out_end) && (w_block + W_block_size >= w_out_end);
-                                constexpr uint32_t kPatchesPerTileRow = 32;
+                                // Posted-write end-of-kernel safety argument
+                                // ------------------------------------------
+                                // Posted writes get no destination ack, so on their own there
+                                // is no guarantee they have committed at the destination by
+                                // the time the kernel exits — we'd be racing the next op.
+                                //
+                                // To make exit safe without paying per-write ack RTT for every
+                                // iter, we do TWO things:
+                                //   (a) Issue every iter EXCEPT the last as POSTED (departure
+                                //       flush only — releases cb_out's L1 once the source is
+                                //       no longer being read by the NoC).
+                                //   (b) Issue the LAST iter as non-posted and follow with
+                                //       async_write_barrier(), which blocks until those
+                                //       writes ack at the destination.
+                                //
+                                // All output writes share the same NoC + VC, and same-VC
+                                // unicast is strictly in-order: the last iter's non-posted
+                                // writes cannot complete before any earlier posted write on
+                                // that VC. So when the last-iter barrier returns, every prior
+                                // posted write has also committed at the destination — the
+                                // kernel can exit safely.
+                                const bool is_last_iter = is_last_outer_iter && (t_block + T_block_size >= t_out_end) &&
+                                                          (h_block + H_block_size >= h_out_end) &&
+                                                          (w_block + W_block_size >= w_out_end);
                                 constexpr uint32_t row_tiles = matmul_N_t;
                                 uint32_t patch_idx = 0;
                                 uint32_t cb_read_offset = 0;
@@ -416,17 +437,15 @@ void kernel_main() {
                                 for (uint32_t t = t_block; t < t_block_end; ++t) {
                                     for (uint32_t h = h_block; h < h_block_end; ++h) {
                                         for (uint32_t w = w_block; w < w_block_end; ++w) {
-                                            if (patch_idx % kPatchesPerTileRow == 0) {
+                                            if (patch_idx % tt::constants::TILE_HEIGHT == 0) {
                                                 rows_waited++;
                                                 cb_out.wait_front(rows_waited * row_tiles);
                                             }
                                             uint32_t out_page_idx =
                                                 batch_idx * T_out_H_out_W_out + t * H_out * W_out + h * W_out + w;
                                             if (is_last_iter) {
-                                                // Last iter: non-posted so the kernel-exit
-                                                // barrier waits for these to ack, which (via
-                                                // same-VC ordering) drains all prior posted
-                                                // writes too.
+                                                // Last iter: non-posted (see safety argument
+                                                // above).
                                                 noc.async_write(
                                                     cb_out,
                                                     out_writer,
@@ -451,12 +470,16 @@ void kernel_main() {
                                     }
                                 }
                                 if (is_last_iter) {
-                                    // Non-posted writes — full ack barrier (also drains all
-                                    // earlier posted writes via same-VC ordering).
+                                    // Full ack barrier: blocks until last-iter non-posted
+                                    // writes ack, which in turn guarantees every earlier
+                                    // posted write on the same VC has also committed (see
+                                    // safety argument above).
                                     noc.async_write_barrier();
                                 } else {
-                                    // Posted writes — departure-only flush is enough to release
-                                    // cb_out's L1 (the source is no longer being read).
+                                    // Posted writes — departure-only flush is enough to
+                                    // release cb_out's L1 (the source is no longer being
+                                    // read by the NoC). Destination commit is deferred to
+                                    // the last-iter barrier.
                                     noc.async_writes_flushed<experimental::Noc::ResponseMode::POSTED>();
                                 }
                                 cb_out.pop_front(output_tiles);

@@ -4,6 +4,7 @@
 
 #include "conv3d_program_factory.hpp"
 #include "conv3d_device_operation_types.hpp"
+#include "kernels/conv3d_gather_tuning.hpp"
 #include "kernels/conv3d_weight_share.hpp"
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/constants.hpp>
@@ -459,18 +460,22 @@ Conv3dProgramFactory::cached_program_t Conv3dProgramFactory::create(
     auto weights_mcast_receiver_sem_id = tt::tt_metal::CreateSemaphore(program, core_grid, INVALID);
 
     // Trid-ring depth for gather_rows_to_shard.  Per-shape autotune (see
-    // conv3d_trid_pipeline_findings.md).  Two data-movement metrics gate the ring; both
+    // conv3d_trid_pipeline_findings.md).  Cutoff constants live in
+    // kernels/conv3d_gather_tuning.hpp so the kernel-side per-call fast-path stays
+    // pinned to the same numbers.  Two data-movement metrics gate the ring; both
     // must clear their thresholds for the ring to engage:
     //
     //   1. Reader-vs-compute balance — bytes per matmul tile op:
     //      intensity = T_shard * H_shard * W_shard * C_in_block_bytes / (M_t * K_t * N_t)
-    //      Below ~128 B/tile the kernel is compute-bound; ring overhead exceeds reader gain.
+    //      Below kGatherIntensityCutoffBytes the kernel is compute-bound; ring overhead
+    //      exceeds reader gain.
     //
     //   2. Per-call gather burst size — reads per inner gather:
     //      inner_burst = T_shard * W_shard
-    //      Below ~N_TRIDS reads each ring iteration trips a barrier-on-(i-N) before earlier
-    //      reads have had time to drain, so the ring is pure overhead.  Setting the floor
-    //      at N_TRIDS itself ensures at least one full ring cycle gets to amortize.
+    //      Below kGatherInnerBurstCutoff (== ring depth) each ring iteration trips a
+    //      barrier-on-(i-N) before earlier reads have had time to drain, so the ring is
+    //      pure overhead.  Floor at the ring depth ensures at least one full cycle to
+    //      amortize.
     //
     // When either threshold fails, gather_trids = 0 and all ring code in the kernel is
     // constexpr-elided.
@@ -484,11 +489,9 @@ Conv3dProgramFactory::cached_program_t Conv3dProgramFactory::create(
     const uint64_t matmul_tiles = static_cast<uint64_t>(matmul_M_t) * matmul_K_t * matmul_N_t;
     const uint64_t bytes_per_tile = matmul_tiles == 0 ? 0 : (reader_bytes_per_block / matmul_tiles);
     const uint32_t inner_gather_burst = T_shard * W_shard;
-    constexpr uint64_t kIntensityCutoff = 128;  // bytes per matmul tile op
-    constexpr uint32_t kInnerBurstCutoff = 8;   // reads per inner gather (== kRingDepthOn)
-    constexpr uint32_t kRingDepthOn = 8;
-    const bool route_through_ring = (bytes_per_tile >= kIntensityCutoff) && (inner_gather_burst >= kInnerBurstCutoff);
-    const uint32_t gather_trids = route_through_ring ? kRingDepthOn : 0u;
+    const bool route_through_ring = (bytes_per_tile >= conv3d_gather_tuning::kGatherIntensityCutoffBytes) &&
+                                    (inner_gather_burst >= conv3d_gather_tuning::kGatherInnerBurstCutoff);
+    const uint32_t gather_trids = route_through_ring ? conv3d_gather_tuning::kGatherTridDepth : 0u;
     log_debug(
         tt::LogOp,
         "gather trid ring: bytes_per_tile={}, inner_burst={}, gather_trids={}",
@@ -783,7 +786,6 @@ Conv3dProgramFactory::cached_program_t Conv3dProgramFactory::create(
         const uint32_t rows_per_group = mcast_rows_per_group;
         const uint32_t bbox_num_cores = grid_size.x * rows_per_group;
         const auto writer_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
-        const uint32_t mcast_iters = N * c_in_per_core * c_out_per_core;
         const uint32_t hw_par = h_out_parallel_factor * w_out_parallel_factor;
 
         // Reset assignments before re-laying out.
@@ -799,6 +801,16 @@ Conv3dProgramFactory::cached_program_t Conv3dProgramFactory::create(
             // mcast_group_id ordering matches the default: c_in_idx * c_out_par + c_out_idx.
             const uint32_t c_in_idx = gid / c_out_parallel_factor;
             const uint32_t c_out_idx = gid % c_out_parallel_factor;
+
+            // Per-group iteration count derived from this group's actual c_in / c_out ranges
+            // (not the global per-core block counts). When C_out_num_blocks isn't a multiple
+            // of c_out_parallel_factor the trailing group has fewer c_out blocks than the
+            // others; using the global c_out_per_core would make passive cores in this group
+            // run more handshakes than active receivers, causing the sender's per-iter ack
+            // wait to deadlock.
+            const uint32_t this_c_in_blocks = std::min(c_in_per_core, C_in_num_blocks - c_in_idx * c_in_per_core);
+            const uint32_t this_c_out_blocks = std::min(c_out_per_core, C_out_num_blocks - c_out_idx * c_out_per_core);
+            const uint32_t mcast_iters = N * this_c_in_blocks * this_c_out_blocks;
 
             const uint32_t bbox_y_start_log = gid * rows_per_group;
             const uint32_t bbox_y_end_log = bbox_y_start_log + rows_per_group - 1;

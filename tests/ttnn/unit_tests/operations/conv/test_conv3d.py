@@ -593,6 +593,132 @@ def test_conv3d_fp32_reduction_c_in_blocking(device, C_in_block):
 
 
 # ---------------------------------------------------------------------------
+# Weight-share PCC coverage
+#
+# Exercises the three weight_share_mode paths in conv3d_program_factory:
+#   - Disabled (single-core group: c_in_par * c_out_par == num_cores or group_size==1)
+#   - Mcast    (multi-core group, num_groups * ceil(group_size / grid.x) <= grid.y)
+#   - Chain    (multi-core group, doesn't fit in row-strip layout — fallback)
+#
+# Mode engagement depends on the device grid; the shapes below were picked so
+# that on a typical Blackhole/Wormhole worker grid they hit the intended path
+# and the rest still validates output correctness.  A PCC fail here means
+# either the per-group handshake (sender/receiver/passive iter counts), the
+# chain pred/succ forwarding, or the posted-write streaming corrupted output.
+# ---------------------------------------------------------------------------
+
+_WEIGHT_SHARE_CASES = [
+    # group_size>1 from t_par; single (c_in, c_out) group → mcast fits trivially.
+    ("mcast_t_par", 32, 32, (1, 1, 1), 1, 4, 8, 8, (0, 0, 0), 32, 32, 1, 4, 8),
+    # group_size>1 from h_par+w_par; single group; padded 3x3 kernel exercises
+    # the gather padding path alongside mcast.
+    ("mcast_hw_par_pad", 32, 32, (3, 3, 3), 1, 4, 8, 8, (0, 1, 1), 32, 32, 2, 2, 4),
+    # Many (c_in, c_out) groups → strips stack along Y until they exceed grid.y;
+    # falls back to chain on a typical 8x10 / 13x10 worker grid (16 groups).
+    ("chain_many_groups", 64, 256, (1, 1, 1), 1, 4, 2, 2, (0, 0, 0), 32, 32, 1, 1, 1),
+    # Single-core group: weight_share_mode == Disabled (each core reads DRAM directly).
+    ("disabled_single_core", 32, 32, (1, 1, 1), 1, 1, 1, 1, (0, 0, 0), 32, 32, 1, 1, 1),
+]
+
+
+@pytest.mark.parametrize(
+    "C_in, C_out, kernel, N, T, H, W, padding, C_in_block, C_out_block, T_out_block, H_out_block, W_out_block",
+    [row[1:] for row in _WEIGHT_SHARE_CASES],
+    ids=[row[0] for row in _WEIGHT_SHARE_CASES],
+)
+def test_conv3d_weight_share_modes(
+    device,
+    C_in,
+    C_out,
+    kernel,
+    N,
+    T,
+    H,
+    W,
+    padding,
+    C_in_block,
+    C_out_block,
+    T_out_block,
+    H_out_block,
+    W_out_block,
+):
+    stride = (1, 1, 1)
+    padding_mode = "zeros"
+    groups = 1
+    dtype = ttnn.DataType.BFLOAT16
+
+    torch.manual_seed(42)
+    input_tensor = torch.randn(N, C_in, T, H, W, dtype=torch.float32)
+    conv3d_module = nn.Conv3d(
+        C_in,
+        C_out,
+        groups=groups,
+        kernel_size=kernel,
+        stride=stride,
+        padding=padding,
+        bias=True,
+        padding_mode=padding_mode,
+    )
+    gt_output = conv3d_module(input_tensor)
+
+    tt_input = prepare_input_tensor(input_tensor, C_in, device, dtype=dtype)
+
+    kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+
+    config = create_conv3d_config(
+        T_out_block=T_out_block,
+        H_out_block=H_out_block,
+        W_out_block=W_out_block,
+        C_out_block=C_out_block,
+        C_in_block=C_in_block,
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        weights_dtype=dtype,
+    )
+
+    tt_weight = ttnn.from_torch(conv3d_module.weight.data, dtype=dtype, pad_value=0)
+    tt_weight = ttnn.experimental.prepare_conv3d_weights(
+        weight_tensor=tt_weight, groups=groups, C_in_block=C_in_block, alignment=ALIGNMENT, device=device
+    )
+    tt_bias = ttnn.from_torch(
+        conv3d_module.bias.data.reshape(1, -1),
+        device=device,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        pad_value=0,
+    )
+
+    tt_output = ttnn.experimental.conv3d(
+        input_tensor=tt_input,
+        weight_tensor=tt_weight,
+        device=device,
+        bias_tensor=tt_bias,
+        dtype=dtype,
+        output_channels=C_out,
+        kernel_size=kernel,
+        stride=stride,
+        groups=groups,
+        padding=padding,
+        padding_mode=padding_mode,
+        config=config,
+        compute_kernel_config=kernel_config,
+    )
+
+    _, _, T_out, H_out, W_out = gt_output.shape
+    tt_output = reshape_output(tt_output, N, T_out, H_out, W_out, C_out, device)
+    assert tt_output.shape == gt_output.shape
+
+    pcc_passed, pcc_message = check_with_pcc(gt_output, tt_output, pcc=0.999)
+    logger.info(f"{pcc_message}")
+    assert pcc_passed, pcc_message
+
+
+# ---------------------------------------------------------------------------
 # Wan 2.2 VAE conv3d profiling
 #
 # One entry per production-tuned conv3d layer (shape + blocking) from the
