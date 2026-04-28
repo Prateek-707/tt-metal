@@ -89,7 +89,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // calling sfpu function from ckernel
             // this part is where parametrization of operation takes part
             test_utils::call_sfpu_operation<APPROX_MODE, is_fp32_dest_acc_en, iterations, FAST_MODE, false /* STABLE_SORT */, CLAMP_NEGATIVE>(
-                SFPU_UNARY_OPERATION, formats.math);
+                SFPU_UNARY_OPERATION, 0, 0, formats.math);
 
             _llk_math_eltwise_unary_sfpu_done_();
         }
