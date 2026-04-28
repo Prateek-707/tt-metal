@@ -7,6 +7,7 @@
 #include "hostdevcommon/common_values.hpp"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "experimental/noc_semaphore.h"
+#include "ttnn/cpp/ttnn/operations/experimental/conv3d/device/kernels/conv3d_weight_share.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_matmul_result_rm = get_compile_time_arg_val(0);
@@ -31,6 +32,12 @@ void kernel_main() {
     constexpr bool use_bias = get_compile_time_arg_val(20) == 1;
     constexpr uint32_t semaphore_id = get_compile_time_arg_val(21);
     constexpr uint32_t cb_zero_tiled = get_compile_time_arg_val(22);
+    // weight_share_mode (see WeightShareMode in conv3d_weight_share.hpp): Disabled, Chain, or Mcast.
+    constexpr WeightShareMode weight_share_mode = static_cast<WeightShareMode>(get_compile_time_arg_val(23));
+    constexpr bool enable_weight_chain = weight_share_mode == WeightShareMode::Chain;
+    constexpr bool enable_weight_mcast = weight_share_mode == WeightShareMode::Mcast;
+    constexpr uint32_t weights_mcast_sender_sem_id = get_compile_time_arg_val(24);
+    constexpr uint32_t weights_mcast_receiver_sem_id = get_compile_time_arg_val(25);
 
     uint32_t argidx = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
@@ -47,6 +54,21 @@ void kernel_main() {
     const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t is_reducer = get_arg_val<uint32_t>(argidx++);
+    // weight_mcast_role: see WeightMcastRole in conv3d_weight_share.hpp.
+    const WeightMcastRole weight_mcast_role = static_cast<WeightMcastRole>(get_arg_val<uint32_t>(argidx++));
+    // Chain pred (roles 2,3) doubles as mcast sender NoC coord (roles 5,6).
+    const uint32_t pred_noc_x = get_arg_val<uint32_t>(argidx++);
+    const uint32_t pred_noc_y = get_arg_val<uint32_t>(argidx++);
+    // Chain succ (roles 1,2). Unused otherwise.
+    const uint32_t succ_noc_x = get_arg_val<uint32_t>(argidx++);
+    const uint32_t succ_noc_y = get_arg_val<uint32_t>(argidx++);
+    // Mcast bbox + counts. Only mcast sender (role 4) needs the bbox; passive (role 6) needs iters.
+    const uint32_t mcast_bbox_start_x = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mcast_bbox_start_y = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mcast_bbox_end_x = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mcast_bbox_end_y = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mcast_num_dests = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mcast_num_iters = get_arg_val<uint32_t>(argidx++);
     const uint32_t num_workers = get_arg_val<uint32_t>(argidx++);
 
     experimental::Noc noc;
@@ -57,6 +79,8 @@ void kernel_main() {
     experimental::CB cb_reduction(cb_reduction_tiled);
     experimental::CB cb_ack(cb_worker_ack_back);
     experimental::Semaphore<> sem(semaphore_id);
+    experimental::Semaphore<> weights_mcast_sender_sem(weights_mcast_sender_sem_id);
+    experimental::Semaphore<> weights_mcast_receiver_sem(weights_mcast_receiver_sem_id);
 
     // Reducer coordinates and worker core coordinates are only present when num_workers > 0
     uint32_t reducer_core_x = 0, reducer_core_y = 0;
@@ -72,7 +96,7 @@ void kernel_main() {
 
     constexpr uint32_t tile_bytes = get_tile_size(cb_weight_tiled);
     constexpr uint32_t partials_tile_bytes = get_tile_size(cb_matmul_interm_tiled);
-    constexpr auto out_args = TensorAccessorArgs<23>();
+    constexpr auto out_args = TensorAccessorArgs<26>();
     constexpr auto weight_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
     const auto out_writer = TensorAccessor(out_args, out_addr);
@@ -114,6 +138,22 @@ void kernel_main() {
         cb_zero.push_back(1);
     }
 
+    // Mcast passive participant: this core sits inside the mcast bbox but has no work. It exists
+    // only to satisfy the multicast handshake (sender's wait depends on every core in the bbox
+    // ack'ing). Run mcast_num_iters handshakes (matching active receivers' iteration count) and
+    // exit before any work-dependent code below.
+    if constexpr (enable_weight_mcast) {
+        if (weight_mcast_role == WeightMcastRole::McastPassive) {
+            for (uint32_t i = 0; i < mcast_num_iters; i++) {
+                weights_mcast_sender_sem.up(noc, pred_noc_x, pred_noc_y, 1);
+                weights_mcast_receiver_sem.wait(1);
+                weights_mcast_receiver_sem.set(0);
+            }
+            noc.async_atomic_barrier();
+            return;
+        }
+    }
+
     // Process each batch element
     for (uint32_t batch_idx = 0; batch_idx < N; batch_idx++) {
         for (uint32_t c_in_block = c_in_block_start; c_in_block < c_in_block_end; c_in_block++) {
@@ -122,24 +162,155 @@ void kernel_main() {
             for (uint32_t c_out_block = c_out_block_start; c_out_block < c_out_block_end; c_out_block++) {
                 const uint32_t c_out_offset_t = c_out_block * matmul_N_t;
 
-                // Read weights and bias for this block
-                cb_weight.reserve_back(weight_tiles);
-                uint32_t weight_write_offset = 0;
+                // Read weights for this block. Strategy depends on weight_share_mode:
+                //   - chain (1): each non-injector receives from pred, each non-tail forwards to succ
+                //   - mcast (2): sender DRAM-reads then multicasts over the bbox; receivers wait
+                //   - off (0): every core reads from DRAM independently
+                if constexpr (enable_weight_chain) {
+                    cb_weight.reserve_back(weight_tiles);
+                    if (weight_mcast_role == WeightMcastRole::Local) {
+                        // Local DRAM read (single-core group inside a chain-mode program).
+                        uint32_t weight_write_offset = 0;
+                        for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
+                            for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
+                                uint32_t weight_idx = row * C_out_t + col;
+                                noc.async_read(
+                                    weight_reader,
+                                    cb_weight,
+                                    tile_bytes,
+                                    {.page_id = weight_idx},
+                                    {.offset_bytes = weight_write_offset});
+                                weight_write_offset += tile_bytes;
+                            }
+                        }
+                        noc.async_read_barrier();
+                    } else {
+                        if (weight_mcast_role == WeightMcastRole::ChainInjector) {
+                            uint32_t weight_write_offset = 0;
+                            for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
+                                for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
+                                    uint32_t weight_idx = row * C_out_t + col;
+                                    noc.async_read(
+                                        weight_reader,
+                                        cb_weight,
+                                        tile_bytes,
+                                        {.page_id = weight_idx},
+                                        {.offset_bytes = weight_write_offset});
+                                    weight_write_offset += tile_bytes;
+                                }
+                            }
+                            noc.async_read_barrier();
+                        } else {
+                            weights_mcast_sender_sem.up(noc, pred_noc_x, pred_noc_y, 1);
+                            weights_mcast_receiver_sem.wait(1);
+                            weights_mcast_receiver_sem.set(0);
+                        }
+                        if (weight_mcast_role != WeightMcastRole::ChainTail) {
+                            weights_mcast_sender_sem.wait(1);
+                            weights_mcast_sender_sem.set(0);
 
-                for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
-                    for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
-                        uint32_t weight_idx = row * C_out_t + col;
-                        noc.async_read(
-                            weight_reader,
-                            cb_weight,
-                            tile_bytes,
-                            {.page_id = weight_idx},
-                            {.offset_bytes = weight_write_offset});
-                        weight_write_offset += tile_bytes;
+                            const uint32_t weight_block_bytes = weight_tiles * tile_bytes;
+                            const uint32_t local_addr = cb_weight.get_write_ptr();
+                            experimental::UnicastEndpoint ep;
+                            noc.async_write(
+                                experimental::use<experimental::CircularBuffer::AddrSelector::WRITE_PTR>(cb_weight),
+                                ep,
+                                weight_block_bytes,
+                                {.offset_bytes = 0},
+                                {.noc_x = succ_noc_x, .noc_y = succ_noc_y, .addr = local_addr});
+                            noc.async_write_barrier();
+
+                            weights_mcast_receiver_sem.up(noc, succ_noc_x, succ_noc_y, 1);
+                            noc.async_atomic_barrier();
+                        }
                     }
+                    cb_weight.push_back(weight_tiles);
+                } else if constexpr (enable_weight_mcast) {
+                    cb_weight.reserve_back(weight_tiles);
+                    if (weight_mcast_role == WeightMcastRole::McastSender) {
+                        // Sender: DRAM read + hardware multicast over the bbox (INCLUDE_SRC
+                        // loopback so the sender's own L1 ends up consistent with receivers).
+                        uint32_t weight_write_offset = 0;
+                        for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
+                            for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
+                                uint32_t weight_idx = row * C_out_t + col;
+                                noc.async_read(
+                                    weight_reader,
+                                    cb_weight,
+                                    tile_bytes,
+                                    {.page_id = weight_idx},
+                                    {.offset_bytes = weight_write_offset});
+                                weight_write_offset += tile_bytes;
+                            }
+                        }
+                        noc.async_read_barrier();
+
+                        // mcast_num_dests is the number of receivers (= number of acks expected
+                        // = num_dests passed to EXCLUDE_SRC mcast API). Host computes this:
+                        //  - sender inside bbox  → mcast_num_dests = bbox_cores - 1
+                        //  - sender outside bbox → mcast_num_dests = bbox_cores
+                        weights_mcast_sender_sem.wait(mcast_num_dests);
+                        weights_mcast_sender_sem.set(0);
+
+                        // EXCLUDE_SRC: sender already has the data from its DRAM read, so don't
+                        // loopback. linked=true lets the API's internal burst-splitting
+                        // (~324 KiB → ~20 × 16 KiB on BH) amortize per-burst setup.
+                        const uint32_t weight_block_bytes = weight_tiles * tile_bytes;
+                        const uint32_t local_addr = cb_weight.get_write_ptr();
+                        experimental::MulticastEndpoint mcast_dst;
+                        noc.async_write_multicast<experimental::Noc::McastMode::EXCLUDE_SRC>(
+                            experimental::use<experimental::CircularBuffer::AddrSelector::WRITE_PTR>(cb_weight),
+                            mcast_dst,
+                            weight_block_bytes,
+                            mcast_num_dests,
+                            {},
+                            {.noc_x_start = mcast_bbox_start_x,
+                             .noc_y_start = mcast_bbox_start_y,
+                             .noc_x_end = mcast_bbox_end_x,
+                             .noc_y_end = mcast_bbox_end_y,
+                             .addr = local_addr},
+                            /*linked=*/true);
+
+                        // No write_barrier between data and flag mcast (per conv2d pattern):
+                        // both go through the same NoC and VC (NOC_CMD_STATIC_VC), so the flag
+                        // can never overtake the data on any receiver. Sender's push_back is
+                        // also correct without a barrier — EXCLUDE_SRC means sender's own L1 is
+                        // not a destination, so the data already in cb_weight from the DRAM read
+                        // is what compute consumes.
+                        weights_mcast_receiver_sem.set(VALID);
+                        weights_mcast_receiver_sem.set_multicast<experimental::Noc::McastMode::EXCLUDE_SRC>(
+                            noc,
+                            mcast_bbox_start_x,
+                            mcast_bbox_start_y,
+                            mcast_bbox_end_x,
+                            mcast_bbox_end_y,
+                            mcast_num_dests,
+                            false);
+                    } else if (weight_mcast_role == WeightMcastRole::McastReceiver) {
+                        // Active receiver: ack sender, wait for VALID, reset for next iteration.
+                        weights_mcast_sender_sem.up(noc, pred_noc_x, pred_noc_y, 1);
+                        weights_mcast_receiver_sem.wait(1);
+                        weights_mcast_receiver_sem.set(0);
+                    }
+                    cb_weight.push_back(weight_tiles);
+                } else {
+                    cb_weight.reserve_back(weight_tiles);
+                    uint32_t weight_write_offset = 0;
+                    for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
+                        for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
+                            uint32_t weight_idx = row * C_out_t + col;
+                            noc.async_read(
+                                weight_reader,
+                                cb_weight,
+                                tile_bytes,
+                                {.page_id = weight_idx},
+                                {.offset_bytes = weight_write_offset});
+                            weight_write_offset += tile_bytes;
+                        }
+                    }
+                    noc.async_read_barrier();
+                    cb_weight.push_back(weight_tiles);
                 }
-                noc.async_read_barrier();
-                cb_weight.push_back(weight_tiles);
 
                 if constexpr (use_bias) {
                     if (is_reducer) {
@@ -217,26 +388,77 @@ void kernel_main() {
                                     sem.up(noc, worker_x, worker_y, 1);
                                 }
 
-                                cb_out.wait_front(output_tiles);
+                                // Incremental wait_front per tile-row of M; no mid-iter pop.
+                                // Compute kernel's untilize pushes one tile-row at a time
+                                // (matmul_N_t tiles per push, M_t pushes total per iter).
+                                // Writer issues NoC writes for row k as soon as `(k+1)*N_t`
+                                // tiles are produced — overlaps writer drain with compute's
+                                // remaining untilize pushes. cb_out is sized to hold the full
+                                // iter (output_tiles = M_t * N_t), so no early pop is needed:
+                                // single barrier + single pop_front at iter end keeps the L1
+                                // source pinned across the whole burst.
+                                //
+                                // Posted writes for all iters except the last one of this
+                                // core's work: no per-write ack RTT, departure-flush is enough
+                                // to release cb_out's L1. Same-VC unicast guarantees in-order
+                                // delivery, so when the last iter's NON-posted barrier returns
+                                // (end-of-kernel async_write_barrier), all earlier posted
+                                // writes on the same VC have committed at the destination too.
+                                const bool is_last_iter =
+                                    (batch_idx + 1 == N) && (c_in_block + 1 == c_in_block_end) &&
+                                    (c_out_block + 1 == c_out_block_end) && (t_block + T_block_size >= t_out_end) &&
+                                    (h_block + H_block_size >= h_out_end) && (w_block + W_block_size >= w_out_end);
+                                constexpr uint32_t kPatchesPerTileRow = 32;
+                                constexpr uint32_t row_tiles = matmul_N_t;
+                                uint32_t patch_idx = 0;
                                 uint32_t cb_read_offset = 0;
-
+                                uint32_t rows_waited = 0;
                                 for (uint32_t t = t_block; t < t_block_end; ++t) {
                                     for (uint32_t h = h_block; h < h_block_end; ++h) {
                                         for (uint32_t w = w_block; w < w_block_end; ++w) {
+                                            if (patch_idx % kPatchesPerTileRow == 0) {
+                                                rows_waited++;
+                                                cb_out.wait_front(rows_waited * row_tiles);
+                                            }
                                             uint32_t out_page_idx =
                                                 batch_idx * T_out_H_out_W_out + t * H_out * W_out + h * W_out + w;
-                                            noc.async_write(
-                                                cb_out,
-                                                out_writer,
-                                                C_out_block_bytes,
-                                                {.offset_bytes = cb_read_offset},
-                                                {.page_id = out_page_idx,
-                                                 .offset_bytes = c_out_block * C_out_block_bytes});
+                                            if (is_last_iter) {
+                                                // Last iter: non-posted so the kernel-exit
+                                                // barrier waits for these to ack, which (via
+                                                // same-VC ordering) drains all prior posted
+                                                // writes too.
+                                                noc.async_write(
+                                                    cb_out,
+                                                    out_writer,
+                                                    C_out_block_bytes,
+                                                    {.offset_bytes = cb_read_offset},
+                                                    {.page_id = out_page_idx,
+                                                     .offset_bytes = c_out_block * C_out_block_bytes});
+                                            } else {
+                                                noc.async_write<
+                                                    experimental::Noc::TxnIdMode::DISABLED,
+                                                    experimental::Noc::ResponseMode::POSTED>(
+                                                    cb_out,
+                                                    out_writer,
+                                                    C_out_block_bytes,
+                                                    {.offset_bytes = cb_read_offset},
+                                                    {.page_id = out_page_idx,
+                                                     .offset_bytes = c_out_block * C_out_block_bytes});
+                                            }
                                             cb_read_offset += C_out_block_bytes;
+                                            patch_idx++;
                                         }
                                     }
                                 }
-                                noc.async_write_barrier();
+                                if (is_last_iter) {
+                                    // Non-posted writes — full ack barrier (also drains all
+                                    // earlier posted writes via same-VC ordering).
+                                    noc.async_write_barrier();
+                                } else {
+                                    // Posted writes — departure-only flush is enough to release
+                                    // cb_out's L1 (the source is no longer being read).
+                                    noc.async_writes_flushed<experimental::Noc::ResponseMode::POSTED>();
+                                }
                                 cb_out.pop_front(output_tiles);
                             }
                         }

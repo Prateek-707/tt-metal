@@ -6,7 +6,14 @@ import os
 
 import pytest
 import torch
-from genmo.mochi_preview.vae.models import ContextParallelConv3d as RefContextParallelConv3d
+
+# `genmo` ships only on GitHub (https://github.com/genmoai/models). Install with:
+#   pip install git+https://github.com/genmoai/models.git
+# When the package is missing, skip this whole test module instead of erroring on collection.
+RefContextParallelConv3d = pytest.importorskip(
+    "genmo.mochi_preview.vae.models",
+    reason="install with: pip install git+https://github.com/genmoai/models.git",
+).ContextParallelConv3d
 from loguru import logger
 
 import ttnn
