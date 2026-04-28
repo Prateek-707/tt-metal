@@ -11,6 +11,7 @@
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/binary/binary_composite.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/fast_reduce_nc.hpp"
 #include "ttnn/operations/reduction/generic/device/reduce_op.hpp"
 #include "ttnn/operations/reduction/reduction_common/reduction_common.hpp"
@@ -486,7 +487,8 @@ Tensor non_height_width_reduce(
     ttnn::SmallVector<int> dims,
     const std::optional<MemoryConfig>& memory_config_arg,
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<DataType>& output_dtype = std::nullopt) {
     auto memory_config = memory_config_arg.value_or(input_tensor.memory_config());
     const auto& input_shape = input_tensor.logical_shape();
     // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
@@ -507,7 +509,7 @@ Tensor non_height_width_reduce(
             tensor_to_reduce, padded_shape, 0.0f, memory_config, std::nullopt, /*use_multicore=*/true, sub_core_grids);
     }
     Tensor output_tensor = ttnn::experimental::reduction::fast_reduce_nc(
-        tensor_to_reduce, dims, /*output=*/std::nullopt, memory_config, config, sub_core_grids);
+        tensor_to_reduce, dims, /*output=*/std::nullopt, memory_config, config, sub_core_grids, output_dtype);
     auto [start, end, step] = get_slice_parameters(input_shape, output_tensor.logical_shape());
     output_tensor = ttnn::slice(output_tensor, start, end, step);
     return output_tensor;
@@ -548,6 +550,12 @@ Tensor reduce(
     bool is_tiled = input_tensor_arg.layout() == TILE_LAYOUT;
     auto input_tensor = is_tiled ? ttnn::fill_implicit_tile_padding(input_tensor_arg, pad_value) : input_tensor_arg;
 
+    // When a fast_reduce_nc is followed by an H/W reduce on a bf16 Sum, ask
+    // fast_reduce_nc to keep its fp32 dest output in fp32 in L1 (no packer
+    // rounding) and downcast just the small final result.  Avoids bf16
+    // double-rounding through the chain (issue #42500).
+    bool widen_to_fp32 = false;
+
     // fast_reduce_nc ignores `scalar` so it can't be used when scalar != 1.0f.
     if (call_fast_nc<reduce_type>(input_tensor.dtype()) && scalar == 1.0f) {
         auto dims = split_height_width_dims(dim, input_tensor);
@@ -569,8 +577,16 @@ Tensor reduce(
                 return reduction_common::zero_volume_reduce<reduce_type>(input_tensor_arg, dim, keepdim, memory_config);
             }
 
+            widen_to_fp32 = reduce_type == reduction_common::ReduceType::Sum && !height_width_dims.empty() &&
+                            input_tensor.dtype() == DataType::BFLOAT16;
+
             input_tensor = non_height_width_reduce(
-                input_tensor, non_height_width_dims, memory_config_arg, compute_kernel_config, sub_core_grids);
+                input_tensor,
+                non_height_width_dims,
+                memory_config_arg,
+                compute_kernel_config,
+                sub_core_grids,
+                widen_to_fp32 ? std::optional<DataType>{DataType::FLOAT32} : std::nullopt);
 
             if (height_width_dims.empty()) {
                 return adjust_shape(
@@ -579,7 +595,7 @@ Tensor reduce(
             dim = height_width_dims;
         }
     }
-    return reduce_impl<reduce_type>(
+    auto result = reduce_impl<reduce_type>(
         input_tensor,
         dim,
         keepdim,
@@ -588,6 +604,9 @@ Tensor reduce(
         scalar,
         non_height_width_dims,
         sub_core_grids);
+    return widen_to_fp32 ? ttnn::typecast(
+                               result, DataType::BFLOAT16, memory_config_arg.value_or(input_tensor_arg.memory_config()))
+                         : result;
 }
 
 Tensor pool_sum(

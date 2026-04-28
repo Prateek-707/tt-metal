@@ -17,7 +17,8 @@ ttnn::Tensor fast_reduce_nc(
     const std::optional<const Tensor>& output,
     const ttnn::MemoryConfig& memory_config,
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::DataType>& output_dtype) {
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE,
         "Input tensor storage type must be DEVICE but got {}",
@@ -37,8 +38,10 @@ ttnn::Tensor fast_reduce_nc(
             temp_input, sorted_dims[i], std::nullopt, memory_config, kernel_config_val, sub_core_grids);
         temp_input = temp_output;
     }
+    // output_dtype only takes effect on the final reduce so the precision
+    // benefit lands at the bf16->H/W boundary (issue #42500).
     return ttnn::prim::fast_reduce_nc(
-        temp_input, sorted_dims.front(), output, memory_config, kernel_config_val, sub_core_grids);
+        temp_input, sorted_dims.front(), output, memory_config, kernel_config_val, sub_core_grids, output_dtype);
 }
 
 }  // namespace ttnn::experimental::reduction
