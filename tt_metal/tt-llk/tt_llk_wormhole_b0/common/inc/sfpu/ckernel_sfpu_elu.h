@@ -14,7 +14,7 @@ namespace ckernel::sfpu
 {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
-inline void _calculate_elu_(std::uint32_t slope)
+inline void _calculate_elu_(std::uint32_t dst_index_in, std::uint32_t dst_index_out, std::uint32_t slope)
 {
     sfpi::vFloat s = Converter::as_float(slope);
 #pragma GCC unroll 8
@@ -30,7 +30,7 @@ inline void _calculate_elu_(std::uint32_t slope)
             {
                 result = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(result, sfpi::RoundMode::NearestEven));
             }
-            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg[(dst_index_out - dst_index_in) * 32] = result;
         }
         v_endif;
         sfpi::dst_reg++;
