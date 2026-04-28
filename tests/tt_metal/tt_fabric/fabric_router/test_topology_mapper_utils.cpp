@@ -4155,13 +4155,34 @@ TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_RealMgdsOve
     const LogicalMultiMeshGraph logical_4x4 = build_logical_multi_mesh_adjacency_graph(mesh_4x4);
     const LogicalMultiMeshGraph logical_dual = build_logical_multi_mesh_adjacency_graph(mesh_dual);
 
-    LogicalMultiMeshMergeRemap remap;
-    const LogicalMultiMeshGraph merged = merge_logical_multi_mesh_adjacency_graphs({logical_4x4, logical_dual}, &remap);
-    ASSERT_EQ(remap.per_mgd_local_to_global_mesh_id.size(), 2u);
-    ASSERT_EQ(remap.per_input_spans.size(), 2u);
-    const std::uint32_t total_meshes = remap.per_input_spans[0].mesh_count + remap.per_input_spans[1].mesh_count;
-    EXPECT_EQ(merged.mesh_adjacency_graphs_.size(), static_cast<std::size_t>(total_meshes));
-    EXPECT_EQ(merged.mesh_level_graph_.get_nodes().size(), static_cast<std::size_t>(total_meshes));
+    // Pre-merge: dual MGD has a mesh–mesh FABRIC link (out-edges from src mesh; reverse is added at merge for
+    // multi-MGD).
+    EXPECT_FALSE(logical_dual.mesh_level_graph_.get_neighbors(MeshId{0}).empty())
+        << "Dual-2x4 MGD should have non-empty mesh-level adjacency for inter-mesh link";
+
+    std::vector<std::map<MeshId, MeshId>> per_part_local_to_global_mesh_ids;
+    const LogicalMultiMeshGraph merged =
+        merge_logical_multi_mesh_adjacency_graphs({logical_4x4, logical_dual}, &per_part_local_to_global_mesh_ids);
+    // 4x4 (mesh 0) -> global 0; dual local 0,1 -> global 1,2; inter-mesh is undirected 1 <-> 2.
+    EXPECT_FALSE(merged.mesh_level_graph_.get_neighbors(MeshId{1}).empty())
+        << "Merge must retain mesh-level edges from each part (dual inter-mesh -> globals 1 and 2)";
+    EXPECT_FALSE(merged.mesh_level_graph_.get_neighbors(MeshId{2}).empty())
+        << "Mesh-level inter-mesh should be symmetric so both endpoint meshes have non-zero degree";
+    std::set<MeshId> all_global_mesh_ids;
+    for (const auto& part_map : per_part_local_to_global_mesh_ids) {
+        for (const auto& [_, gid] : part_map) {
+            all_global_mesh_ids.insert(gid);
+        }
+    }
+    EXPECT_EQ(all_global_mesh_ids.size(), merged.mesh_adjacency_graphs_.size());
+    std::set<std::size_t> mgd_source_indices;
+    for (std::size_t i = 0; i < per_part_local_to_global_mesh_ids.size(); ++i) {
+        if (!per_part_local_to_global_mesh_ids[i].empty()) {
+            mgd_source_indices.insert(i);
+        }
+    }
+    EXPECT_EQ(mgd_source_indices.size(), 2u);
+    EXPECT_EQ(merged.mesh_level_graph_.get_nodes().size(), all_global_mesh_ids.size());
 }
 
 TEST_F(TopologyMapperUtilsTest, MergeLogicalMultiMeshAdjacencyGraphs_DisjointMeshIdsMerges) {
@@ -4175,12 +4196,7 @@ mesh_descriptors {
   host_topology   { dims: [ 1, 1 ] }
   channels { count: 2 policy: RELAXED }
 }
-graph_descriptors {
-  name: "G0"
-  type: "FABRIC"
-  instances { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
-}
-top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 )";
 
     static constexpr const char* kMgdMesh1 = R"(
@@ -4191,12 +4207,7 @@ mesh_descriptors {
   host_topology   { dims: [ 1, 1 ] }
   channels { count: 2 policy: RELAXED }
 }
-graph_descriptors {
-  name: "G0"
-  type: "FABRIC"
-  instances { mesh { mesh_descriptor: "M0" mesh_id: 1 } }
-}
-top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 )";
 
     MeshGraphDescriptor mgd_a{std::string(kMgdMesh0)};
@@ -5053,7 +5064,7 @@ TEST_F(TopologyMapperUtilsTest, MockClusterBH6U_2x4Pipeline) {
 // Generate rank bindings E2E (topology path)
 // =============================================================================
 // Same pipeline as tools/scaleout/generate_rank_bindings.cpp `run_topology_mapping` (merged logical
-// graph, `LogicalMultiMeshMergeRemap`, `MeshGraph` host ranks, `map_multi_mesh_to_physical`). Requires
+// graph, per-MGD local -> global mesh id maps, `MeshGraph` host ranks, `map_multi_mesh_to_physical`). Requires
 // mock PSD (TT_METAL_MOCK_CLUSTER_DESC_PATH) like other Tier-2 tests.
 
 // Sits with TopologyMapperUtilsTest: E2E / `generate_rank_bindings` path (mock PSD, MGDs, MeshGraph) — see
