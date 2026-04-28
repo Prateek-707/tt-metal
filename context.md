@@ -197,26 +197,26 @@ The order is **not** a simple rotation. `RingIdSequencer` alternates between for
 
 | Device | Position | Pattern |
 |--------|----------|---------|
-| D0/D1 | Start of line | All backward (receives from D2→D4→D6) |
-| D2/D3 | Middle | Alternates: backward, forward, backward |
-| D4/D5 | Middle | Alternates: backward, forward, forward |
-| D6/D7 | End of line | All forward (receives from D4→D2→D0) |
+| D0/D1 | Start of line | All forward (receives from D6→D4→D2) |
+| D2/D3 | Middle (ring_index=1) | Alternates: bwd=1, fwd=2 |
+| D4/D5 | Middle (ring_index=2) | Alternates: bwd=2, fwd=1 |
+| D6/D7 | End of line | All backward (receives from D0→D2→D4) |
 
 > **Code ref**: `sdpa/device/kernels/dataflow/ring_utils.hpp:25-91` (`RingIdSequencer`)
 > **Code ref**: `sdpa/device/kernels/dataflow/fused_op_receiver.hpp:35` (sequencer initialization)
 
-#### K/V Chunk Processing Order (verified against implementation)
+#### K/V Chunk Processing Order (verified against RingIdSequencer trace)
 
 | Device | Iter 0 | Iter 1 | Iter 2 | Iter 3 |
 |--------|--------|--------|--------|--------|
-| D0 (R0) | C0,C7 (local) | C1,C6 (←D2) | C2,C5 (←D4) | C3,C4 (←D6) |
-| D1 (R1) | C0,C7 (local) | C1,C6 (←D3) | C2,C5 (←D5) | C3,C4 (←D7) |
+| D0 (R0) | C0,C7 (local) | C3,C4 (←D6) | C2,C5 (←D4) | C1,C6 (←D2) |
+| D1 (R1) | C0,C7 (local) | C3,C4 (←D7) | C2,C5 (←D5) | C1,C6 (←D3) |
 | D2 (R0) | C1,C6 (local) | C2,C5 (←D4) | C0,C7 (←D0) | C3,C4 (←D6) |
 | D3 (R1) | C1,C6 (local) | C2,C5 (←D5) | C0,C7 (←D1) | C3,C4 (←D7) |
 | D4 (R0) | C2,C5 (local) | C3,C4 (←D6) | C1,C6 (←D2) | C0,C7 (←D0) |
 | D5 (R1) | C2,C5 (local) | C3,C4 (←D7) | C1,C6 (←D3) | C0,C7 (←D1) |
-| D6 (R0) | C3,C4 (local) | C2,C5 (←D4) | C1,C6 (←D2) | C0,C7 (←D0) |
-| D7 (R1) | C3,C4 (local) | C2,C5 (←D5) | C1,C6 (←D3) | C0,C7 (←D1) |
+| D6 (R0) | C3,C4 (local) | C0,C7 (←D0) | C1,C6 (←D2) | C2,C5 (←D4) |
+| D7 (R1) | C3,C4 (local) | C0,C7 (←D1) | C1,C6 (←D3) | C2,C5 (←D5) |
 
 **Note**: C0-C7 are original chunk IDs. Each device computes partial attention with its local Q against the received K/V, then accumulates results. The AllGather fused signaler synchronizes data availability.
 

@@ -314,7 +314,7 @@ Original chunk 6 is LOCAL to D2/D3
 "Original chunk 6" identifies WHERE the incorrect output appears (Q positions), not WHEN/HOW the error is introduced. Each Q chunk computes attention against ALL K/V chunks across 4 ring iterations:
 
 ```
-Core 20's work for Q chunk 14 on D2:
+Core 20's work for Q chunk 14 on D2 (verified against RingIdSequencer):
 ┌──────────┬─────────────────┬─────────────────────────┐
 │ Iter     │ K/V Chunks      │ Source                  │
 ├──────────┼─────────────────┼─────────────────────────┤
@@ -324,6 +324,13 @@ Core 20's work for Q chunk 14 on D2:
 │ 3        │ C3, C4          │ Received from D6        │
 └──────────┴─────────────────┴─────────────────────────┘
 ```
+
+**D2's direction pattern** (from `RingIdSequencer` trace):
+- `backward_expected=1, forward_expected=2`
+- Iter 0: local
+- Iter 1: backward direction → receives from D4 (ring_index=2)
+- Iter 2: switches to forward → receives from D0 (ring_index=0)
+- Iter 3: continues forward → receives from D6 (ring_index=3)
 
 The final output is softmax-normalized across ALL iterations. Any iteration could introduce the error.
 
