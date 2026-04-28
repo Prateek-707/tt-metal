@@ -506,6 +506,24 @@ void Cluster::start_driver(umd::DeviceParams& device_params) const {
 
 Cluster::~Cluster() {
     log_info(tt::LogDevice, "Closing user mode device drivers");
+
+    // FIX AE (#42429): Mark ALL remote chips relay-broken before close_device().
+    // UMD's close_device() -> RemoteChip::close_device() calls set_power_state() and
+    // assert_risc_reset() which go through the remote communication layer and may trigger
+    // wait_for_non_mmio_flush(). If the relay is dead, this blocks for up to 5 seconds,
+    // which allows a racing open_device() (new Cluster) to start while UMD destructors
+    // are still running -> heap corruption of shared global state.
+    // Since we're tearing down, no future I/O needs the flush to succeed.
+    try {
+        for (const auto& chip_id : this->all_chip_ids()) {
+            if (this->cluster_desc_->is_chip_remote(chip_id)) {
+                this->driver_->mark_relay_broken(chip_id);
+            }
+        }
+    } catch (...) {
+        // Best-effort; if this fails, the try/catch below still protects us.
+    }
+
     // FIX J: driver_->close_device() can throw UmdException (e.g. ETH relay timeout during
     // RemoteChip::close_device()).  Destructors are implicitly noexcept, so an uncaught
     // exception here calls std::terminate() -> SIGABRT.  Catch and log instead.
@@ -844,7 +862,18 @@ void Cluster::write_core(const void* mem_ptr, uint32_t sz_in_bytes, tt_cxy_pair 
     }
 
     if (this->cluster_desc_->is_chip_remote(chip_id)) {
-        this->driver_->wait_for_non_mmio_flush(chip_id);
+        // FIX AE (#42429): catch flush timeout so a dead relay doesn't hang the caller for 5s.
+        // On timeout, mark relay broken so all subsequent flushes for this chip are instant.
+        try {
+            this->driver_->wait_for_non_mmio_flush(chip_id);
+        } catch (const std::exception& e) {
+            log_warning(
+                tt::LogDevice,
+                "FIX AE: wait_for_non_mmio_flush(chip {}) threw: {}. Marking relay broken.",
+                chip_id,
+                e.what());
+            this->driver_->mark_relay_broken(chip_id);
+        }
     }
 }
 
@@ -894,7 +923,17 @@ void Cluster::write_core_immediate(const void* mem_ptr, uint32_t sz_in_bytes, tt
     this->driver_->write_to_device_reg(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
 
     if (this->cluster_desc_->is_chip_remote(chip_id)) {
-        this->driver_->wait_for_non_mmio_flush(chip_id);
+        // FIX AE (#42429): catch flush timeout so a dead relay doesn't hang the caller for 5s.
+        try {
+            this->driver_->wait_for_non_mmio_flush(chip_id);
+        } catch (const std::exception& e) {
+            log_warning(
+                tt::LogDevice,
+                "FIX AE: wait_for_non_mmio_flush(chip {}) threw: {}. Marking relay broken.",
+                chip_id,
+                e.what());
+            this->driver_->mark_relay_broken(chip_id);
+        }
     }
 }
 
@@ -923,7 +962,17 @@ void Cluster::write_reg(const std::uint32_t* mem_ptr, tt_cxy_pair target, uint64
     tt::umd::CoreCoord target_coord = soc_desc.get_coord_at(target, CoordSystem::TRANSLATED);
     this->driver_->write_to_device_reg(mem_ptr, size_in_bytes, target.chip, target_coord, addr);
     if (this->cluster_desc_->is_chip_remote(chip_id)) {
-        this->driver_->wait_for_non_mmio_flush(chip_id);
+        // FIX AE (#42429): catch flush timeout so a dead relay doesn't hang the caller for 5s.
+        try {
+            this->driver_->wait_for_non_mmio_flush(chip_id);
+        } catch (const std::exception& e) {
+            log_warning(
+                tt::LogDevice,
+                "FIX AE: wait_for_non_mmio_flush(chip {}) threw: {}. Marking relay broken.",
+                chip_id,
+                e.what());
+            this->driver_->mark_relay_broken(chip_id);
+        }
     }
 }
 
@@ -981,7 +1030,17 @@ void Cluster::noc_multicast_write(
     this->driver_->noc_multicast_write(const_cast<void*>(mem_ptr), sz_in_bytes, chip_id, start_coord, end_coord, addr);
 
     if (this->cluster_desc_->is_chip_remote(chip_id)) {
-        this->driver_->wait_for_non_mmio_flush(chip_id);
+        // FIX AE (#42429): catch flush timeout so a dead relay doesn't hang the caller for 5s.
+        try {
+            this->driver_->wait_for_non_mmio_flush(chip_id);
+        } catch (const std::exception& e) {
+            log_warning(
+                tt::LogDevice,
+                "FIX AE: wait_for_non_mmio_flush(chip {}) threw: {}. Marking relay broken.",
+                chip_id,
+                e.what());
+            this->driver_->mark_relay_broken(chip_id);
+        }
     }
 }
 
