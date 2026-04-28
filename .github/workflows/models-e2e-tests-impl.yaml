@@ -129,11 +129,15 @@ jobs:
         run: |
           mkdir -p generated/test_reports generated/test_logs
           # Capture stdout+stderr to a per-leg .log file for ai-summary.
-          # tee masks the pipeline exit code, so re-emit the test command's
-          # status via PIPESTATUS so the step still fails on test failure.
+          # The cmd from the matrix can be multiple shell statements; wrap
+          # them in a brace group so the tee captures combined output.
+          # tee masks the pipeline exit code, so re-emit the group's status
+          # via PIPESTATUS so the step still fails on test failure.
           SAFE_NAME=$(echo "${{ matrix.test-group.name }}" | tr ' /' '__')
           LOG_FILE="generated/test_logs/${SAFE_NAME}_${{ job.check_run_id }}.log"
-          ${{ matrix.test-group.cmd }} 2>&1 | tee "$LOG_FILE"
+          {
+            ${{ matrix.test-group.cmd }}
+          } 2>&1 | tee "$LOG_FILE"
           exit ${PIPESTATUS[0]}
       - name: Save environment data
         id: save-environment-data
@@ -171,7 +175,15 @@ jobs:
         # the action is merged upstream. Pre-merge it lives on a personal fork.
         uses: ppetrovicTT/tt-github-actions/.github/actions/ai_summary/job@ppetrovic/ai-summary
         with:
-          config-path: .github/workflows/all-model-tests-ai-summary-config.yaml
+          config: |
+            {
+              "model": "anthropic/claude-sonnet-4-5-20250929",
+              "workspace": "${{ github.workspace }}/docker-job",
+              "job_summary": {
+                "log_dirs": ["generated/test_logs"],
+                "output_dir": "generated/ai_summaries"
+              }
+            }
           api-key: ${{ secrets.TT_CHAT_API_KEY }}
           api-url: ${{ secrets.TT_CHAT_URL }}
           job-name: ${{ matrix.test-group.name }}
