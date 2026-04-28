@@ -223,6 +223,35 @@ The order is **not** a simple rotation. `RingIdSequencer` alternates between for
 > **Code ref**: `ring_joint_sdpa_program_factory.cpp:141-163` (forward/backward expected computation)
 > **Code ref**: `ring_joint_sdpa_program_factory.cpp:48-88` (algorithm description in comments)
 
+#### Q Position to Global Position Mapping
+
+Each device's local Q positions map to global positions via the balanced chunk assignment:
+
+| Device | Local chunks | Local pos 0-2047 maps to | Local pos 2048-4095 maps to |
+|--------|--------------|--------------------------|----------------------------|
+| D2/D3  | C1, C6       | Global 2048-4095 (C1)    | Global 12288-14335 (C6)    |
+
+**Example: Q chunk 14 on D2**
+- Local range: [3584, 3839] (256 positions)
+- Global range: [13824, 14079] (within C6's global range)
+
+#### Causal Masking Interaction with Ring Iterations
+
+For causal SDPA, Q at global position `g` can only attend to K/V at positions ≤ `g`.
+
+**Example: Q chunk 14 (global 13824-14079) on D2**
+
+| Iter | K/V chunks | Global K/V ranges          | Causal status |
+|------|------------|----------------------------|---------------|
+| 0    | C1, C6     | [2048,4095], [12288,14335] | C1: full, C6: **partial** |
+| 1    | C2, C5     | [4096,6143], [10240,12287] | C2: full, C5: full |
+| 2    | C0, C7     | [0,2047], [14336,16383]    | C0: full, C7: **skip** |
+| 3    | C3, C4     | [6144,8191], [8192,10239]  | C3: full, C4: full |
+
+Key: C6 has the **causal boundary** (Q chunk 14 only uses K/V at 12288-14079). C7 is entirely masked.
+
+> **Code ref**: `context.py:analyze_q_chunk_ring_iterations()` (analysis utility)
+
 ### Q Distribution to Compute Cores (per device)
 Compute grid: 12×10 = 120 cores
 Q tensor per device: (1, 32, 4096, 576) → 32 heads × 16 q_chunks = 512 total Q chunks

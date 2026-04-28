@@ -478,19 +478,138 @@ for q in range(NUM_Q_CHUNKS_PER_HEAD):
 
 ---
 
+---
+
+## Core 20 Ring Iteration Analysis (D2)
+
+### Q Chunks Processed by Core 20
+
+Core 20 processes local head 7's Q chunks in zigzag order:
+
+| pos_within_core | Q chunk | Type  | Local range   | Global range      |
+|-----------------|---------|-------|---------------|-------------------|
+| 0               | 0       | light | [0, 255]      | [2048, 2303]      |
+| 1               | 15      | HEAVY | [3840, 4095]  | [14080, 14335]    |
+| 2               | 1       | light | [256, 511]    | [2304, 2559]      |
+| 3               | 14      | HEAVY | [3584, 3839]  | [13824, 14079] ← AFFECTED |
+
+### Complete Work Matrix: All Q Chunks × All Ring Iterations
+
+```
+                    │ Iter 0 (C1,C6) │ Iter 1 (C2,C5) │ Iter 2 (C0,C7) │ Iter 3 (C3,C4) │
+                    │ local          │ from D4        │ from D0        │ from D6        │
+────────────────────┼────────────────┼────────────────┼────────────────┼────────────────┤
+pos 0: Q0  (light)  │ C1:PART C6:SKIP│ C2:SKIP C5:SKIP│ C0:full C7:SKIP│ C3:SKIP C4:SKIP│
+pos 1: Q15 (HEAVY)  │ C1:full C6:full│ C2:full C5:full│ C0:full C7:SKIP│ C3:full C4:full│
+pos 2: Q1  (light)  │ C1:PART C6:SKIP│ C2:SKIP C5:SKIP│ C0:full C7:SKIP│ C3:SKIP C4:SKIP│
+pos 3: Q14 (HEAVY)  │ C1:full C6:PART│ C2:full C5:full│ C0:full C7:SKIP│ C3:full C4:full│
+```
+
+Legend: `full` = all K/V used, `PART` = causal boundary, `SKIP` = all K/V masked
+
+### Key Observations from Work Matrix
+
+**1. Light Q chunks do NO WORK in iterations 1 and 3**
+
+Q0 and Q1 (global positions ~2048-2559) can only attend to K/V at positions ≤ 2559:
+- C0 (0-2047): valid
+- C1 (2048-4095): partial
+- C2-C7 (4096+): ALL SKIPPED
+
+In iter 1 (C2,C5) and iter 3 (C3,C4), light Q chunks skip ALL K/V → zero compute!
+
+**2. Processing alternates between zero-work and heavy-work**
+
+Within each iteration, core 20 processes: Q0 → Q15 → Q1 → Q14
+
+In iteration 1:
+- Q0: SKIP both → **no compute**
+- Q15: full both → **heavy compute**
+- Q1: SKIP both → **no compute**
+- Q14: full both → **heavy compute**
+
+**3. Q14 is processed LAST with preceding zero-work phase**
+
+In iteration 3 (last ring iteration):
+```
+Q0:  SKIP, SKIP → no work
+Q15: full, full → work
+Q1:  SKIP, SKIP → no work  ← preceding Q14
+Q14: full, full → work     ← AFFECTED
+```
+
+Q14 is processed immediately after Q1, which did zero work. If there's stale accumulator state from the "no work" path that isn't properly initialized, it could affect Q14.
+
+**4. Q15 vs Q14 difference**
+
+Both are HEAVY, both do similar work, but:
+- Q15 is at pos_within_core=1 (preceded by Q0 which did PART work in iter 0)
+- Q14 is at pos_within_core=3 (preceded by Q1 which did NO work in iters 1,3)
+
+The "no work" path preceding Q14 could leave uninitialized state.
+
+### Verification Script
+
+```python
+from context import analyze_q_chunk_ring_iterations
+
+# See complete work for all Q chunks
+for q in [0, 15, 1, 14]:
+    result = analyze_q_chunk_ring_iterations('D2', q)
+    print(f"Q{q}: {result['global_range']}")
+    for it in result['iterations']:
+        print(f"  Iter {it['iteration']}: {it['kv_status']}")
+```
+
+---
+
+### Hypothesis: Zero-Work Path State Leak
+
+The work matrix reveals that Q14 (affected) is always processed immediately after Q1, which does **zero work** in iterations 1 and 3 (all K/V skipped).
+
+Possible root cause: The "skip all K/V" code path may not properly initialize accumulator state, leaving stale values that affect the subsequent Q chunk (Q14).
+
+**Evidence supporting this:**
+- Q14 is at pos_within_core=3 (last), preceded by Q1 (zero work in iters 1,3)
+- Q15 is at pos_within_core=1, preceded by Q0 (partial work in iter 0) → not affected
+- The bug manifests non-deterministically → could be uninitialized memory
+
+**To verify:** Check the compute kernel's handling of the "all K/V skipped" case:
+- Is the accumulator explicitly zeroed?
+- Are running max/sum values properly initialized?
+- Is there a fast-path that skips initialization?
+
 ### Next Steps
 
-1. **Instrument per-iteration dumps:** Add debug output after each ring iteration to capture:
+1. **Check zero-work path initialization:** In the compute kernel, trace what happens when ALL K/V chunks are skipped for a Q chunk. Look for:
+   - Accumulator initialization
+   - Running max/sum state
+   - Any early-exit that might skip reset
+
+2. **Compare Q1 and Q0 behavior:** Q0 does PART work in iter 0 (not zero), Q1 does zero work in iters 1,3. This difference in "preceding Q chunk work" correlates with affected (Q14) vs unaffected (Q15).
+
+3. **Instrument per-iteration dumps:** Add debug output after each ring iteration to capture:
    - Accumulator state (running sum)
    - Running max (for numerically stable softmax)
    - Compare between determinism iterations
 
-2. **Check core 23:** Why is it never affected despite same pattern (head 7, HEAVY, pos_within_core=3)?
-   - Core 23 processes q_chunk=8 (first HEAVY chunk)
-   - Cores 20-22 process q_chunks 10,12,14 (later HEAVY chunks)
-   - Is there something special about the first HEAVY chunk?
+4. **Why core 23 is NOT affected (Q8 vs Q10/12/14):**
 
-3. **Investigate D2/D3 ring position:** These devices are at ring_index=1, meaning:
+   All at pos_within_core=3, all HEAVY, all preceded by light Q with zero-work iterations. But:
+
+   | Q chunk | Core | C6 attendance | Affected? |
+   |---------|------|---------------|-----------|
+   | Q8      | 23   | 12.5%         | NO        |
+   | Q10     | 22   | 37.5%         | YES       |
+   | Q12     | 21   | 62.5%         | YES       |
+   | Q14     | 20   | 87.5%         | YES       |
+
+   **Key difference:** Q8 is at the START of C6 (positions 0-255), while Q10/12/14 are LATER in C6.
+
+   Hypothesis: The bug is triggered when processing a SIGNIFICANT portion of a partial K/V chunk.
+   Q8 only uses 12.5% of C6, which may not trigger the bug path.
+
+5. **Investigate D2/D3 ring position:** These devices are at ring_index=1, meaning:
    - They receive data from devices at ring_index=2 (D4/D5) in iteration 1
    - They receive data from devices at ring_index=0 (D0/D1) in iteration 2
    - Check if the direction-alternating pattern affects accumulation order

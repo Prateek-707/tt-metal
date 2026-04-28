@@ -524,6 +524,107 @@ def print_local_q_core(local_head_id, local_q_chunk_idx):
     return info
 
 
+# =============================================================================
+# RING ITERATION ANALYSIS UTILITIES
+# =============================================================================
+def local_to_global_pos(local_pos, device_chunks):
+    """
+    Convert local sequence position on a device to global position.
+
+    Args:
+        local_pos: Position within device's sequence shard (0 to PER_DEVICE_SEQ-1)
+        device_chunks: Tuple of (chunk_early, chunk_late) that device owns
+
+    Returns:
+        Global sequence position (0 to GLOBAL_SEQ-1)
+    """
+    c_early, c_late = device_chunks
+    if local_pos < CHUNK_SIZE:
+        # First half: from early chunk
+        return c_early * CHUNK_SIZE + local_pos
+    else:
+        # Second half: from late chunk
+        return c_late * CHUNK_SIZE + (local_pos - CHUNK_SIZE)
+
+
+def q_chunk_to_local_range(q_chunk_idx):
+    """Convert local Q chunk index to local position range."""
+    q_chunk_size = SCALED_PARAMS["q_chunk_size"]
+    start = q_chunk_idx * q_chunk_size
+    end = (q_chunk_idx + 1) * q_chunk_size - 1
+    return (start, end)
+
+
+def q_chunk_to_global_range(q_chunk_idx, device_chunks):
+    """
+    Convert local Q chunk index to global position range.
+
+    Args:
+        q_chunk_idx: Q chunk index local to device (0 to NUM_Q_CHUNKS_PER_HEAD-1)
+        device_chunks: Tuple of (chunk_early, chunk_late) that device owns
+
+    Returns:
+        Tuple of (global_start, global_end) positions
+    """
+    local_start, local_end = q_chunk_to_local_range(q_chunk_idx)
+    global_start = local_to_global_pos(local_start, device_chunks)
+    global_end = local_to_global_pos(local_end, device_chunks)
+    return (global_start, global_end)
+
+
+def get_kv_chunk_status_for_q(q_global_end, kv_chunk_id):
+    """
+    Determine if a K/V chunk is valid for a Q position (causal masking).
+
+    Args:
+        q_global_end: Last global position of the Q chunk
+        kv_chunk_id: K/V chunk ID (0-7)
+
+    Returns:
+        "full", "partial", or "skip"
+    """
+    kv_start = kv_chunk_id * CHUNK_SIZE
+    kv_end = (kv_chunk_id + 1) * CHUNK_SIZE - 1
+
+    if kv_start > q_global_end:
+        return "skip"  # All K/V positions are after max Q position
+    elif kv_end <= q_global_end:
+        return "full"  # All K/V positions are valid
+    else:
+        return "partial"  # Some K/V positions are masked
+
+
+def analyze_q_chunk_ring_iterations(device, local_q_chunk_idx):
+    """
+    Analyze which K/V chunks contribute to a Q chunk across all ring iterations.
+
+    Returns dict with iteration details including which K/V chunks are used.
+    """
+    device_chunks = DEVICE_CHUNKS[device]
+    global_start, global_end = q_chunk_to_global_range(local_q_chunk_idx, device_chunks)
+
+    result = {
+        "device": device,
+        "local_q_chunk": local_q_chunk_idx,
+        "global_range": (global_start, global_end),
+        "iterations": [],
+    }
+
+    for ring_iter in range(RP_FACTOR):
+        kv_chunks = RING_ITERATIONS[(device, ring_iter)]
+        iter_info = {
+            "iteration": ring_iter,
+            "kv_chunks": kv_chunks,
+            "kv_status": {},
+        }
+        for kv_c in kv_chunks:
+            status = get_kv_chunk_status_for_q(global_end, kv_c)
+            iter_info["kv_status"][kv_c] = status
+        result["iterations"].append(iter_info)
+
+    return result
+
+
 if __name__ == "__main__":
     print("Test Configuration Summary")
     print("=" * 60)
