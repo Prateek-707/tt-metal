@@ -49,11 +49,16 @@ def _needs_extended_worker_l1(num_procs: int) -> bool:
     return False
 
 
+def _compute_worker_l1_size(num_procs: int) -> int:
+    """Per-rank worker L1 size. The LM-head host (see ``_needs_extended_worker_l1``) gets a larger budget."""
+    return 1499000 if _needs_extended_worker_l1(num_procs) else 1431568
+
+
 @contextlib.contextmanager
 def open_mesh_device():
     """Open mesh device using bh_2d_mesh_device_context (pod pipeline settings)."""
     num_procs = int(ttnn.distributed_context_get_size())
-    worker_l1_size = 1499000 if _needs_extended_worker_l1(num_procs) else 1431568
+    worker_l1_size = _compute_worker_l1_size(num_procs)
     if not os.environ.get("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS"):
         os.environ["TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS"] = "30000"
     device_params = {
@@ -138,6 +143,20 @@ def create_parser() -> argparse.ArgumentParser:
         help="Number of users/slots (KV cache batch size) for the decoder stages",
     )
     parser.add_argument(
+        "--enable-sram-hot-experts",
+        action="store_true",
+        help=(
+            "Pin the highest-frequency routed experts to per-core L1 via "
+            "prepare_compressed_sram_slots. Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1."
+        ),
+    )
+    parser.add_argument(
+        "--sram-hot-experts-ceiling",
+        type=int,
+        default=64,
+        help="Maximum number of SRAM-pinned hot experts per MoE layer (top-N by routing frequency).",
+    )
+    parser.add_argument(
         "--launch-only",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -175,10 +194,15 @@ def run_demo(
     launch_only: bool = False,
     io_socket_descriptor_prefix: str | None = None,
     num_slots: int = 64,
+    enable_sram_hot_experts: bool = False,
+    sram_hot_experts_ceiling: int = 64,
 ) -> None:
     """Run the pod pipeline. Requires 4, 16, or 64 distributed processes."""
     iterations = max_new_tokens
     logger.info(f"Starting DeepSeek V3 B1 demo (iterations={iterations})")
+
+    num_procs = int(ttnn.distributed_context_get_size())
+    worker_l1_size = _compute_worker_l1_size(num_procs)
 
     with open_mesh_device() as mesh_device:
         # Initialize model pipeline
@@ -193,6 +217,9 @@ def run_demo(
             moe_layer_id_override=moe_layer_id_override,
             io_socket_descriptor_prefix=io_socket_descriptor_prefix,
             num_slots=num_slots,
+            worker_l1_size=worker_l1_size,
+            enable_sram_hot_experts=enable_sram_hot_experts,
+            sram_hot_experts_ceiling=sram_hot_experts_ceiling,
         )
 
         my_mesh_id = mesh_device.get_system_mesh_id()
@@ -255,6 +282,9 @@ def main(argv: list[str] | None = None) -> int:
         if not index_path.is_file():
             parser.error(f"--model-path must contain model.safetensors.index.json (missing {index_path})")
 
+    if args.enable_sram_hot_experts and os.environ.get("TT_METAL_ALLOCATOR_MODE_HYBRID") != "1":
+        parser.error("--enable-sram-hot-experts requires TT_METAL_ALLOCATOR_MODE_HYBRID=1; export it before launching.")
+
     io_socket_descriptor_prefix = args.io_socket_descriptor_prefix
     if args.launch_only and io_socket_descriptor_prefix is None:
         io_socket_descriptor_prefix = "deepseek"
@@ -273,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         launch_only=args.launch_only,
         io_socket_descriptor_prefix=io_socket_descriptor_prefix,
         num_slots=args.num_slots,
+        enable_sram_hot_experts=args.enable_sram_hot_experts,
+        sram_hot_experts_ceiling=args.sram_hot_experts_ceiling,
     )
     print(file=sys.stdout, flush=True)
     return 0
