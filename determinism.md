@@ -272,9 +272,9 @@ from determinism import analyze_ring_iteration_for_chunk
 analyze_ring_iteration_for_chunk("D2", 6)
 ```
 
-**Conclusion:** **The affected data is processed during LOCAL iteration (iter 0), NOT during ring exchange.**
+**Conclusion:** Original chunk 6 is owned by D2/D3, meaning the OUTPUT for these Q positions is computed on D2/D3.
 
-This is critical: the bug is NOT in CCL/ring communication. It's in local K/V processing.
+**⚠️ CORRECTION:** This does NOT mean the bug is in local K/V processing. See revised analysis below.
 
 ---
 
@@ -297,11 +297,46 @@ Core 20 processes head 7's Q chunks [0, 1, 14, 15]
     ⇒ Q chunk 14 (affected) is last position (pos_in_head=3)
 
 Original chunk 6 is LOCAL to D2/D3
-    ⇒ Processed at ring iteration 0
-
-Ring iteration 0 = LOCAL data
-    ⇒ BUG IS NOT IN RING EXCHANGE, IT'S IN LOCAL COMPUTATION
+    ⇒ D2/D3 compute the OUTPUT for these Q positions
 ```
+
+---
+
+### ⚠️ Revised Understanding: Ring Iterations
+
+**Previous (FLAWED) reasoning:**
+```
+"Original chunk 6 processed at iteration 0" ⇒ "Bug is in local computation"
+```
+
+**Why this is wrong:**
+
+"Original chunk 6" identifies WHERE the incorrect output appears (Q positions), not WHEN/HOW the error is introduced. Each Q chunk computes attention against ALL K/V chunks across 4 ring iterations:
+
+```
+Core 20's work for Q chunk 14 on D2:
+┌──────────┬─────────────────┬─────────────────────────┐
+│ Iter     │ K/V Chunks      │ Source                  │
+├──────────┼─────────────────┼─────────────────────────┤
+│ 0        │ C1, C6          │ Local (D2's own data)   │
+│ 1        │ C2, C5          │ Received from D4        │
+│ 2        │ C0, C7          │ Received from D0        │
+│ 3        │ C3, C4          │ Received from D6        │
+└──────────┴─────────────────┴─────────────────────────┘
+```
+
+The final output is softmax-normalized across ALL iterations. Any iteration could introduce the error.
+
+**What we KNOW vs. DON'T KNOW:**
+
+| Known | Unknown |
+|-------|---------|
+| Output error location: Q chunk 14 | Which ring iteration introduces error |
+| Affected core: 20/21/22 | Whether error is in attention, accumulation, or normalization |
+| Position within core: 3 (last) | Why last position is affected |
+| Devices: D2/D3 (ring_index=1) | Root cause of non-determinism |
+
+**Next step:** Dump intermediate accumulators after each ring iteration to narrow down which iteration introduces the error.
 
 ---
 
@@ -350,10 +385,10 @@ EOF
 | Attribute | Consistent? | Values |
 |-----------|-------------|--------|
 | Local head | ✓ ALWAYS | 7 |
-| RP devices | ✓ ALWAYS | D2 and/or D3 (row 1) |
-| Original chunk | ✓ ALWAYS | 6 |
+| RP devices | ✓ ALWAYS | D2 and/or D3 (row 1, ring_index=1) |
+| Output chunk | ✓ ALWAYS | 6 (Q positions where error appears) |
 | Q chunk type | ✓ ALWAYS | HEAVY (≥8) |
-| Ring iteration | ✓ ALWAYS | 0 (LOCAL) |
+| Ring iteration | ? UNKNOWN | Error source could be any of 0-3 |
 | Specific core | ✗ VARIES | 20, 21, or 22 |
 | Specific Q chunk | ✗ VARIES | 10, 12, or 14 |
 | Which UP device | ✗ VARIES | D2, D3, or both |
@@ -369,8 +404,9 @@ All runs affect local head 7
 All runs affect D2/D3 (row 1, ring_index=1)
     ⇒ Bug is specific to middle devices in linear topology
 
-All runs affect original chunk 6
-    ⇒ Bug involves this specific data shard
+All runs: error appears in output chunk 6's Q positions
+    ⇒ D2/D3 compute these outputs (chunk 6 is local to row 1)
+    ⇒ Does NOT tell us which ring iteration introduces error
 
 All affected Q chunks are HEAVY (10, 12, 14)
     ⇒ Bug only manifests in high-workload chunks
@@ -378,8 +414,8 @@ All affected Q chunks are HEAVY (10, 12, 14)
 Affected core varies (20, 21, 22)
     ⇒ NOT a specific core bug, but something about head 7's cores
 
-Cores 20, 21, 22 all process head 7's HEAVY chunks
-    ⇒ Bug is in the HEAVY chunk processing path for head 7
+Cores 20, 21, 22 all process head 7's HEAVY chunks at pos_within_core=3
+    ⇒ Bug is in the LAST position each core processes
 ```
 
 ---
@@ -414,11 +450,11 @@ for q in range(NUM_Q_CHUNKS_PER_HEAD):
 | Attribute | Consistent? | Values |
 |-----------|-------------|--------|
 | Local head | ✓ ALWAYS | 7 |
-| RP devices | ✓ ALWAYS | D2, D3 (row 1) |
-| Original chunk | ✓ ALWAYS | 6 |
+| RP devices | ✓ ALWAYS | D2, D3 (row 1, ring_index=1) |
+| Output chunk | ✓ ALWAYS | 6 (Q positions where error appears) |
 | Q chunk type | ✓ ALWAYS | HEAVY (≥8) |
 | pos_within_core | ✓ ALWAYS | **3 (last position)** |
-| Ring iteration | ✓ ALWAYS | 0 (LOCAL) |
+| Ring iteration | ? UNKNOWN | Could be any of 0-3 (need instrumentation) |
 | Specific core | ✗ VARIES | 20, 21, or 22 |
 | Specific Q chunk | ✗ VARIES | 10, 12, or 14 |
 
@@ -426,8 +462,28 @@ for q in range(NUM_Q_CHUNKS_PER_HEAD):
 
 ### Open Questions
 
-1. **Why local head 7 specifically?** All other local heads (0-6, 8-31) are fine.
-2. **Why pos_within_core=3?** The LAST chunk a core processes. Off-by-one? Cleanup issue?
-3. **Why not core 23?** It also has a HEAVY chunk at pos_within_core=3, but never affected.
-4. **Why original chunk 6?** Other chunks on D2/D3 (chunk 1) are fine.
-5. **What's the race condition?** Same code, same data, different results between iterations.
+1. **Which ring iteration introduces the error?** Need to dump intermediate accumulators per iteration.
+2. **Why local head 7 specifically?** All other local heads (0-6, 8-31) are fine.
+3. **Why pos_within_core=3?** The LAST chunk a core processes. Off-by-one? Cleanup issue?
+4. **Why not core 23?** It also has a HEAVY chunk at pos_within_core=3, but never affected.
+5. **Why D2/D3 specifically?** These are ring_index=1 (middle devices). D0/D1 (index 0) and D4-D7 (index 2,3) are fine.
+6. **What's the race condition?** Same code, same data, different results between iterations.
+
+---
+
+### Next Steps
+
+1. **Instrument per-iteration dumps:** Add debug output after each ring iteration to capture:
+   - Accumulator state (running sum)
+   - Running max (for numerically stable softmax)
+   - Compare between determinism iterations
+
+2. **Check core 23:** Why is it never affected despite same pattern (head 7, HEAVY, pos_within_core=3)?
+   - Core 23 processes q_chunk=8 (first HEAVY chunk)
+   - Cores 20-22 process q_chunks 10,12,14 (later HEAVY chunks)
+   - Is there something special about the first HEAVY chunk?
+
+3. **Investigate D2/D3 ring position:** These devices are at ring_index=1, meaning:
+   - They receive data from devices at ring_index=2 (D4/D5) in iteration 1
+   - They receive data from devices at ring_index=0 (D0/D1) in iteration 2
+   - Check if the direction-alternating pattern affects accumulation order
