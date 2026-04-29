@@ -97,8 +97,21 @@ jobs:
             exit 1
           fi
           echo "Using ASan runtime: $ASAN_LIB"
+
+          # The clang runtime directory contains all sanitizer .so files (ASan,
+          # UBSan, etc.).  The installed tt-metal libraries were built with
+          # -fsanitize=address,leak,undefined so they reference both the ASan AND
+          # UBSan runtimes.  Adding the directory to LD_LIBRARY_PATH lets the
+          # dynamic linker find every runtime .so it needs.
+          CLANG_RT_DIR="$(dirname "$ASAN_LIB")"
+          echo "Clang runtime dir: $CLANG_RT_DIR"
+          ls "$CLANG_RT_DIR"/libclang_rt.* || true
+
           echo "ASAN_LIB=$ASAN_LIB" >> "$GITHUB_ENV"
-          echo "LD_PRELOAD=$ASAN_LIB" >> "$GITHUB_ENV"
+          echo "CLANG_RT_DIR=$CLANG_RT_DIR" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CLANG_RT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          # LD_PRELOAD is set per-command in the run step (not globally) to avoid
+          # interfering with cmake / ninja / compiler-check sub-processes.
           echo "ASAN_OPTIONS=detect_leaks=0:color=always" >> "$GITHUB_ENV"
           echo "LSAN_OPTIONS=suppressions=/usr/share/tt-metalium/lsan.supp" >> "$GITHUB_ENV"
 
@@ -114,11 +127,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          CMAKE_EXTRA_ARGS=""
-          if [ "${{ inputs.build-type }}" = "ASan" ]; then
-            # The installed libs are ASan-instrumented; the examples must be too.
-            CMAKE_EXTRA_ARGS="-DCMAKE_C_FLAGS=-fsanitize=address -DCMAKE_CXX_FLAGS=-fsanitize=address -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address"
-          fi
+          ASAN_BUILD="${{ inputs.build-type == 'ASan' && 'true' || 'false' }}"
 
           for example in /usr/share/${{ inputs.product }}/examples/*; do
 
@@ -126,9 +135,25 @@ jobs:
             # Wouldn't it be nice if we could have nested groups?
             # Yeah, others thought so, too. https://github.com/actions/toolkit/issues/1001
             echo "::group::${example_name} - build"
-            cd `mktemp -d`
-            cmake -G Ninja -S "$example" -B . $CMAKE_EXTRA_ARGS
-            cmake --build .
+            cd "$(mktemp -d)"
+
+            CMAKE_ARGS=(-G Ninja -S "$example" -B .)
+            if [ "$ASAN_BUILD" = "true" ]; then
+              # The installed libs were built with -fsanitize=address,leak,undefined.
+              # The examples must use the same flags so the sanitizer runtimes match.
+              # Use an array so flags with spaces are passed correctly to cmake.
+              SANITIZE_FLAGS="-fno-omit-frame-pointer -fsanitize=address,leak,undefined"
+              CMAKE_ARGS+=(
+                "-DCMAKE_C_FLAGS=${SANITIZE_FLAGS}"
+                "-DCMAKE_CXX_FLAGS=${SANITIZE_FLAGS}"
+                "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,leak,undefined"
+              )
+            fi
+
+            # Clear LD_PRELOAD during build so cmake's compiler checks and
+            # ninja/compiler sub-processes don't run under ASan needlessly.
+            LD_PRELOAD="" cmake "${CMAKE_ARGS[@]}"
+            LD_PRELOAD="" cmake --build .
             echo "::endgroup::"
 
             # Find and run the built executable
@@ -136,7 +161,11 @@ jobs:
             for exe in $exec_path; do
               exe_basename=$(basename "$exe")
               echo "::group::${exe_basename} - run"
-              "$exe"
+              if [ "$ASAN_BUILD" = "true" ]; then
+                LD_PRELOAD="${ASAN_LIB}" "$exe"
+              else
+                "$exe"
+              fi
               echo "::endgroup::"
             done
           done
