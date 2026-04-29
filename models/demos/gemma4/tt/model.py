@@ -530,9 +530,9 @@ class Gemma4Model:
         # Softcapping: tanh(logits / cap) * cap — element-wise, works on sharded vocab
         if self.final_logit_softcapping and self.final_logit_softcapping > 0:
             cap = self.final_logit_softcapping
-            logits = ttnn.mul(logits, 1.0 / cap)
-            logits = ttnn.tanh(logits)
-            logits = ttnn.mul(logits, cap)
+            ttnn.mul(logits, 1.0 / cap)
+            ttnn.tanh(logits)
+            ttnn.mul(logits, cap)
 
         # All-gather sharded vocab dim back to full vocab.
         # Skip when on-device sampling is active (decode) — sampling handles distributed top-k.

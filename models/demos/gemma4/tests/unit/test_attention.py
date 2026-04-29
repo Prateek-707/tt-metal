@@ -21,7 +21,7 @@ from models.demos.gemma4.config import MeshConfig, ModeConfig
 from models.demos.gemma4.tt.attention import Gemma4Attention, Gemma4AttentionConfig
 from models.demos.gemma4.tt.ccl import CCLManager
 
-from ...tests.test_factory import TestFactory, compare_tensors, parametrize_mesh_with_fabric
+from ...tests.test_factory import PREFILL_BUCKETS, TestFactory, compare_tensors, parametrize_mesh_with_fabric
 
 
 def _skip_if_l1_overflow(config, mesh_device):
@@ -88,7 +88,7 @@ def _from_device(tensor, mesh_device):
 
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_idx", [0, 5], ids=["sliding", "global"])
-@pytest.mark.parametrize("seq_len", [32], ids=["seq32"])
+@pytest.mark.parametrize("seq_len", PREFILL_BUCKETS, ids=[f"seq{b}" for b in PREFILL_BUCKETS])
 def test_attention_prefill(layer_idx, seq_len, mesh_device, reset_seeds):
     """Test prefill attention against HF reference with PCC >= 0.95."""
     hf_text_config, hf_attn, config, tt_attn, mesh_config = _setup_attention(mesh_device, layer_idx)

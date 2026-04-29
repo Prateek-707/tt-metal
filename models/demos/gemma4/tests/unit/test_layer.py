@@ -15,7 +15,13 @@ import ttnn
 from models.demos.gemma4.tt.layer import Gemma4DecoderLayer
 from models.demos.gemma4.tt.model_config import Gemma4ModelArgs
 
-from ...tests.test_factory import TestFactory, compare_tensors, parametrize_batch_seq, parametrize_mesh_with_fabric
+from ...tests.test_factory import (
+    PREFILL_BUCKETS,
+    TestFactory,
+    compare_tensors,
+    parametrize_batch_seq,
+    parametrize_mesh_with_fabric,
+)
 
 # ── Config / Structure Tests ───────────────────────────────────────────────
 
@@ -122,7 +128,7 @@ def _create_gemma4_model_args(hf_text_config):
 
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_idx", [0], ids=["sliding"])
-@parametrize_batch_seq(configs=[(1, 32)], ids=["prefill_32"])
+@parametrize_batch_seq(configs=[(1, L) for L in PREFILL_BUCKETS])
 def test_layer_forward(batch_size, seq_len, layer_idx, mesh_device, reset_seeds):
     """
     Full decoder layer PCC test: compares TT layer against HF reference.

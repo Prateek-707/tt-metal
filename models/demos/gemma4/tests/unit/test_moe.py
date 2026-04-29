@@ -13,6 +13,7 @@ import ttnn
 from models.demos.gemma4.tt.moe import MoEBlock
 
 from ...tests.test_factory import (
+    PREFILL_BUCKETS,
     TestFactory,
     compare_tensors,
     parametrize_batch_seq,
@@ -23,7 +24,7 @@ from ...tests.test_factory import (
 
 @skip_if_not_moe
 @parametrize_mesh_with_fabric()
-@parametrize_batch_seq(configs=[(1, 32)], ids=["prefill_32"])
+@parametrize_batch_seq(configs=[(1, L) for L in PREFILL_BUCKETS])
 def test_moe(batch_size, seq_len, mesh_device, reset_seeds):
     """Test MoE end-to-end on device against HF reference.
 

@@ -20,6 +20,26 @@ from ..tt.model_config import Gemma4ModelArgs
 
 _DEFAULT_MODEL_PATH = "/mnt/MLPerf/tt_dnn-models/google/gemma-4-26B-A4B-it"
 
+# Canonical prefill length buckets — power-of-2 sequence lengths from 128 up to
+# the largest Gemma4 context window (256k for the bigger variants). Tests
+# parametrize over these so prefill kernels are exercised at every supported
+# length. Long lengths are gated by the --max-prefill CLI option (see conftest);
+# tests above the cap are auto-skipped to keep the routine loop fast.
+PREFILL_BUCKETS = [
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+]
+
 
 def _get_model_path():
     return os.getenv("HF_MODEL") or os.getenv("GEMMA4_MODEL_PATH", _DEFAULT_MODEL_PATH)
@@ -165,8 +185,13 @@ def compare_tensors(tt_tensor, torch_tensor, mesh_device=None, pcc_threshold=0.9
 
 
 def parametrize_batch_seq(configs=None, ids=None):
-    """Parametrize test with batch/seq combinations."""
-    configs = configs or [(1, 1), (1, 128)]
+    """Parametrize test with batch/seq combinations.
+
+    Default covers decode (seq=1) plus every PREFILL_BUCKETS length. Prefill
+    lengths above the --max-prefill CLI option are auto-skipped at runtime by
+    the _enforce_max_prefill fixture in conftest.py.
+    """
+    configs = configs or [(1, 1)] + [(1, L) for L in PREFILL_BUCKETS]
     ids = ids or ["decode" if seq_len == 1 else f"prefill_{seq_len}" for _, seq_len in configs]
     return pytest.mark.parametrize("batch_size, seq_len", configs, ids=ids)
 
