@@ -377,19 +377,19 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
         width: int = 0,
         num_frames: int = 81,
     ):
-        if "DEMO_WEIGHTS_T2V" in os.environ:
+        if "DEMO_WEIGHTS_DIR_T2V" in os.environ:
             from pipelines.pipeline import create_pipeline as create_t2v_pipeline
 
             return create_t2v_pipeline(
                 mesh_device=mesh_device,
-                weights_dir=os.environ["DEMO_WEIGHTS_T2V"],
+                weights_dir=os.environ["DEMO_WEIGHTS_DIR_T2V"],
             )
-        if "DEMO_WEIGHTS_I2V" in os.environ:
+        if "DEMO_WEIGHTS_DIR_I2V" in os.environ:
             from pipelines.pipeline_i2v import create_i2v_pipeline
 
             return create_i2v_pipeline(
                 mesh_device=mesh_device,
-                weights_dir=os.environ["DEMO_WEIGHTS_I2V"],
+                weights_dir=os.environ["DEMO_WEIGHTS_DIR_I2V"],
             )
         device_configs = {}
         if ttnn.device.is_blackhole():
