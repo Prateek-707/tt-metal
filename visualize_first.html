@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>no_balancing — D2 Core Work Visualization</title>
+    <style>
+        * { box-sizing: border-box; font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace; }
+        body { background: #1a1a2e; color: #eee; padding: 20px; margin: 0; }
+        h1, h2, h3 { color: #00d9ff; margin-top: 30px; }
+        .container { max-width: 1500px; margin: 0 auto; }
+
+        .info-panel {
+            background: #16213e; padding: 16px 20px; border-radius: 8px; margin: 16px 0;
+        }
+        .info-panel code {
+            background: #2d3748; padding: 2px 6px; border-radius: 3px; color: #68d391;
+        }
+
+        /* Top controls */
+        .controls {
+            display: flex; flex-wrap: wrap; gap: 16px; align-items: center;
+            background: #16213e; padding: 12px 16px; border-radius: 8px; margin: 16px 0;
+        }
+        .controls label { color: #00d9ff; font-size: 13px; }
+        .controls select, .controls button {
+            background: #2d3748; color: #eee; border: 1px solid #4a5568;
+            padding: 6px 10px; border-radius: 4px; font-family: inherit; font-size: 13px;
+            cursor: pointer;
+        }
+        .controls button:hover { background: #4a5568; }
+
+        /* Compute grid */
+        .grid-container {
+            display: inline-block; background: #16213e; padding: 15px; border-radius: 8px; margin: 10px 0;
+        }
+        .grid-label { text-align: center; font-size: 16px; font-weight: bold; margin-bottom: 10px; color: #00d9ff; }
+        .compute-grid {
+            display: grid;
+            grid-template-columns: repeat(12, 44px);
+            grid-template-rows: repeat(10, 44px);
+            gap: 2px;
+        }
+        .core {
+            width: 44px; height: 44px;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            font-size: 10px; border-radius: 4px; cursor: pointer; transition: transform 0.1s;
+            position: relative; border: 1px solid transparent;
+        }
+        .core .core-idx { font-weight: bold; }
+        .core .core-work { font-size: 8px; opacity: 0.85; }
+        .core:hover { transform: scale(1.25); z-index: 100; outline: 2px solid #00d9ff; }
+        .core.selected { outline: 3px solid #ffd700; }
+        .core.extra-work { border-color: #ffd700; }
+        .core.head-match { box-shadow: 0 0 0 2px #ff66cc inset; }
+        .core.dim { opacity: 0.25; }
+
+        /* Tooltip */
+        .tooltip {
+            position: absolute; background: #000; color: #fff; padding: 10px;
+            border-radius: 4px; font-size: 11px; z-index: 1000; pointer-events: none;
+            white-space: pre; display: none;
+            border: 1px solid #00d9ff;
+        }
+
+        /* Tables */
+        table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 12px; }
+        th, td { border: 1px solid #4a5568; padding: 6px 10px; text-align: left; }
+        th { background: #2d3748; color: #00d9ff; }
+        tr:nth-child(even) { background: #1a1a2e; }
+        tr:hover { background: #2d3748 !important; }
+
+        /* Status cells */
+        .status-full { background: #2d5a3d; color: #c6f6d5; text-align: center; font-weight: bold; }
+        .status-partial { background: #b7791f; color: #fffaf0; text-align: center; font-weight: bold; }
+        .status-skip { background: #4a5568; color: #a0aec0; text-align: center; }
+
+        /* Heat legend */
+        .legend {
+            display: flex; gap: 16px; flex-wrap: wrap; margin: 16px 0;
+            padding: 12px 16px; background: #16213e; border-radius: 8px; align-items: center;
+        }
+        .legend-item { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+        .legend-color { width: 22px; height: 22px; border-radius: 4px; }
+
+        .heat-strip {
+            display: inline-flex; height: 22px; border-radius: 4px; overflow: hidden;
+        }
+        .heat-strip > div { width: 12px; height: 100%; }
+
+        .iter-legend {
+            display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+        }
+        .iter-pill {
+            padding: 4px 10px; border-radius: 12px; font-size: 11px;
+            background: #2d3748; border: 1px solid #4a5568;
+        }
+        .iter-pill b { color: #00d9ff; }
+
+        .detail-panel {
+            background: #16213e; padding: 16px 20px; border-radius: 8px; margin: 16px 0;
+            min-height: 100px;
+        }
+        .summary-stats { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 8px; }
+        .stat { background: #2d3748; padding: 8px 14px; border-radius: 6px; }
+        .stat .label { color: #a0aec0; font-size: 11px; }
+        .stat .value { color: #00d9ff; font-size: 18px; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>no_balancing variant — D2 core × ring iteration map</h1>
+
+        <div class="info-panel">
+            <p>
+                <strong>Test:</strong>
+                <code>test_mla_sdpa[blackhole-no_balancing-rpxup-4x2-line-1link-pcc_check-no_trace-determinism_check-1-128-1-576-128-seq128k-q_bf16_kv_bf8]</code>
+            </p>
+            <p>
+                <strong>Device D2</strong> sits at <code>ring_index=1</code> on a 4-device line, holds local heads <code>0..31</code> and seq <code>[4096, 8191]</code>.
+                Compute grid is <code>12×10 = 120</code> cores. Each core gets 5 (first 32 cores) or 4 (remaining 88) flat positions out of <code>32 heads × 16 q_chunks = 512</code>.
+                <code>is_balanced=False</code> ⇒ no host reordering and no zigzag remap, so <code>position == (local_head, local_q_chunk)</code>.
+            </p>
+            <p>
+                <strong>Ring sequence on D2 (rid → KV global range):</strong>
+            </p>
+            <div class="iter-legend">
+                <span class="iter-pill">iter 0 → <b>rid=1</b> KV [4096, 8191] (local, diagonal — partial)</span>
+                <span class="iter-pill">iter 1 → <b>rid=2</b> KV [8192, 12287] (future K — skip)</span>
+                <span class="iter-pill">iter 2 → <b>rid=0</b> KV [0, 4095] (past K — full)</span>
+                <span class="iter-pill">iter 3 → <b>rid=3</b> KV [12288, 16383] (future K — skip)</span>
+            </div>
+        </div>
+
+        <div class="controls">
+            <label>Color cores by:</label>
+            <select id="color-mode">
+                <option value="work">Total active inner K-chunks (work)</option>
+                <option value="num-positions">Positions per core (4 vs 5)</option>
+                <option value="iter0-partial">iter-0 partial K-chunks</option>
+            </select>
+
+            <label style="margin-left: 16px;">Highlight cores processing local head:</label>
+            <select id="head-filter">
+                <option value="-1">— none —</option>
+            </select>
+
+            <button id="reset-btn">Reset selection</button>
+        </div>
+
+        <div class="legend">
+            <div class="legend-item">
+                <span>Heat (low → high):</span>
+                <span class="heat-strip" id="heat-strip"></span>
+                <span id="heat-range"></span>
+            </div>
+            <div class="legend-item">
+                <span class="legend-color" style="border: 2px solid #ffd700; background: #2d3748;"></span>
+                <span>5-position core (first 32)</span>
+            </div>
+            <div class="legend-item">
+                <span class="legend-color" style="box-shadow: 0 0 0 2px #ff66cc inset; background: #2d3748;"></span>
+                <span>processes selected head</span>
+            </div>
+            <div class="legend-item">
+                <span class="legend-color" style="outline: 3px solid #ffd700; background: #2d3748;"></span>
+                <span>currently selected</span>
+            </div>
+        </div>
+
+        <div class="grid-container">
+            <div class="grid-label">D2 compute grid (12×10) — click a core for details</div>
+            <div class="compute-grid" id="grid"></div>
+        </div>
+
+        <div class="tooltip" id="tooltip"></div>
+
+        <h2>Selected core detail</h2>
+        <div class="detail-panel" id="detail-panel">
+            <em>Click a core in the grid above to see its per-position × per-iteration breakdown.</em>
+        </div>
+
+        <h2>All cores — work assignment summary</h2>
+        <p style="font-size: 12px; color: #a0aec0;">
+            Each row shows: core index, grid coord, owned flat positions, the (head, q_chunk) decoding, and total active inner K-chunks across all 4 ring iterations.
+        </p>
+        <div style="max-height: 480px; overflow-y: auto;">
+            <table id="all-cores-table">
+                <thead>
+                    <tr>
+                        <th>Core</th>
+                        <th>Grid (x, y)</th>
+                        <th>Positions</th>
+                        <th>Heads × q_chunks</th>
+                        <th>iter 0 (partial)</th>
+                        <th>iter 2 (full)</th>
+                        <th>Total active</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>
+        // ============================================================
+        // CONFIG (mirrors first.py for the no_balancing variant)
+        // ============================================================
+        const COMPUTE_GRID = [12, 10];
+        const NUM_CORES = 120;                        // 12 * 10
+        const NUM_Q_CHUNKS_PER_HEAD = 16;             // 4096 / 256
+        const PER_DEVICE_NH = 32;                     // local heads on D2
+        const TOTAL_Q_CHUNKS = 512;                   // 32 * 16
+        const CORES_WITH_EXTRA = 32;                  // 512 % 120
+        const BASE_CHUNKS_PER_CORE = 4;               // 512 // 120
+        const EXTRA_CHUNKS = 1;                       // no zigzag → +1, not +2
+
+        const Q_CHUNK_SIZE = 256;
+        const K_CHUNK_SIZE = 128;
+        const PER_DEVICE_SEQ = 4096;
+        const D2_SEQ_START = 4096;                    // global start of D2 seq
+        const NUM_INNER_K_CHUNKS = PER_DEVICE_SEQ / K_CHUNK_SIZE;  // 32
+
+        // Ring iterations on D2 (ring_index=1, line topology)
+        // Each entry: {rid, kvStart, kvEnd, label}
+        const RING_ITERS = [
+            { iter: 0, rid: 1, kvStart: 4096,  kvEnd: 8191,  label: 'rid=1 (local)' },
+            { iter: 1, rid: 2, kvStart: 8192,  kvEnd: 12287, label: 'rid=2 (skip)' },
+            { iter: 2, rid: 0, kvStart: 0,     kvEnd: 4095,  label: 'rid=0 (past)' },
+            { iter: 3, rid: 3, kvStart: 12288, kvEnd: 16383, label: 'rid=3 (skip)' },
+        ];
+
+        // ============================================================
+        // CORE WORK COMPUTATION
+        // ============================================================
+        function getCorePositions(coreIdx) {
+            let startPos, numPositions;
+            if (coreIdx < CORES_WITH_EXTRA) {
+                startPos = coreIdx * (BASE_CHUNKS_PER_CORE + EXTRA_CHUNKS);
+                numPositions = BASE_CHUNKS_PER_CORE + EXTRA_CHUNKS;  // 5
+            } else {
+                startPos = CORES_WITH_EXTRA * (BASE_CHUNKS_PER_CORE + EXTRA_CHUNKS) +
+                           (coreIdx - CORES_WITH_EXTRA) * BASE_CHUNKS_PER_CORE;
+                numPositions = BASE_CHUNKS_PER_CORE;  // 4
+            }
+            return { startPos, numPositions };
+        }
+
+        function decodePosition(flatPos) {
+            const head = Math.floor(flatPos / NUM_Q_CHUNKS_PER_HEAD);
+            const qChunk = flatPos % NUM_Q_CHUNKS_PER_HEAD;
+            return { head, qChunk };
+        }
+
+        function qChunkGlobalRange(qChunk) {
+            // On D2: global = D2_SEQ_START + local
+            const localStart = qChunk * Q_CHUNK_SIZE;
+            return {
+                gStart: D2_SEQ_START + localStart,
+                gEnd:   D2_SEQ_START + localStart + Q_CHUNK_SIZE - 1,
+            };
+        }
+
+        // For Q chunk q on D2 processing K block from ring iter, return:
+        //   {status, activeKChunks}
+        function statusForQAndIter(qChunk, iter) {
+            const { gStart, gEnd } = qChunkGlobalRange(qChunk);
+            const { kvStart, kvEnd } = iter;
+            if (kvStart > gEnd) return { status: 'skip', activeKChunks: 0 };
+            if (kvEnd <= gStart) return { status: 'full', activeKChunks: NUM_INNER_K_CHUNKS };
+            // partial — count valid inner k-chunks (k_start <= q_end)
+            let valid = 0;
+            for (let k = 0; k < NUM_INNER_K_CHUNKS; k++) {
+                const kStart = kvStart + k * K_CHUNK_SIZE;
+                if (kStart <= gEnd) valid += 1;
+            }
+            return { status: 'partial', activeKChunks: valid };
+        }
+
+        // Per-core summary
+        function getCoreData(coreIdx) {
+            const { startPos, numPositions } = getCorePositions(coreIdx);
+            const positions = [];
+            for (let i = 0; i < numPositions; i++) {
+                const flatPos = startPos + i;
+                const { head, qChunk } = decodePosition(flatPos);
+                const perIter = RING_ITERS.map(it => statusForQAndIter(qChunk, it));
+                positions.push({ flatPos, posWithinCore: i, head, qChunk, perIter });
+            }
+
+            // Aggregate
+            let totalActive = 0;
+            const iterTotals = [0, 0, 0, 0];
+            positions.forEach(p => p.perIter.forEach((s, i) => {
+                totalActive += s.activeKChunks;
+                iterTotals[i] += s.activeKChunks;
+            }));
+
+            const headsTouched = Array.from(new Set(positions.map(p => p.head))).sort((a, b) => a - b);
+
+            return { coreIdx, startPos, numPositions, positions, totalActive, iterTotals, headsTouched };
+        }
+
+        // Pre-compute all cores
+        const allCoreData = [];
+        for (let i = 0; i < NUM_CORES; i++) allCoreData.push(getCoreData(i));
+
+        // Heat range
+        const works = allCoreData.map(c => c.totalActive);
+        const minWork = Math.min(...works);
+        const maxWork = Math.max(...works);
+
+        // ============================================================
+        // COLOR HELPERS
+        // ============================================================
+        function lerp(a, b, t) { return a + (b - a) * t; }
+        function heatColor(value, minV, maxV) {
+            // Cool→hot: blue → cyan → green → yellow → red
+            const t = maxV > minV ? (value - minV) / (maxV - minV) : 0;
+            // Stops at 0, 0.25, 0.5, 0.75, 1
+            const stops = [
+                [40, 60, 110],    // dark blue
+                [40, 110, 180],   // blue
+                [50, 160, 130],   // teal-green
+                [200, 160, 60],   // amber
+                [200, 70, 60],    // red
+            ];
+            const seg = Math.min(Math.floor(t * (stops.length - 1)), stops.length - 2);
+            const localT = (t * (stops.length - 1)) - seg;
+            const c = [0, 1, 2].map(i => Math.round(lerp(stops[seg][i], stops[seg + 1][i], localT)));
+            return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+        }
+
+        // Build heat strip in legend
+        const heatStrip = document.getElementById('heat-strip');
+        for (let i = 0; i < 16; i++) {
+            const div = document.createElement('div');
+            div.style.background = heatColor(i, 0, 15);
+            heatStrip.appendChild(div);
+        }
+        document.getElementById('heat-range').textContent = ` (${minWork} – ${maxWork} active K-chunks)`;
+
+        // ============================================================
+        // GRID RENDER
+        // ============================================================
+        const grid = document.getElementById('grid');
+        const tooltip = document.getElementById('tooltip');
+        const cellByIdx = new Map();
+        let selectedCoreIdx = null;
+        let highlightHead = -1;
+
+        function renderGrid() {
+            grid.innerHTML = '';
+            cellByIdx.clear();
+            const mode = document.getElementById('color-mode').value;
+            for (let y = 0; y < COMPUTE_GRID[1]; y++) {
+                for (let x = 0; x < COMPUTE_GRID[0]; x++) {
+                    const coreIdx = y * COMPUTE_GRID[0] + x;
+                    const data = allCoreData[coreIdx];
+                    const cell = document.createElement('div');
+                    cell.className = 'core';
+
+                    // Coloring
+                    let value, vmin, vmax;
+                    if (mode === 'num-positions') {
+                        value = data.numPositions; vmin = 4; vmax = 5;
+                    } else if (mode === 'iter0-partial') {
+                        value = data.iterTotals[0]; vmin = Math.min(...allCoreData.map(c => c.iterTotals[0])); vmax = Math.max(...allCoreData.map(c => c.iterTotals[0]));
+                    } else {
+                        value = data.totalActive; vmin = minWork; vmax = maxWork;
+                    }
+                    cell.style.background = heatColor(value, vmin, vmax);
+                    cell.style.color = '#fff';
+
+                    if (data.numPositions > BASE_CHUNKS_PER_CORE) cell.classList.add('extra-work');
+
+                    if (highlightHead >= 0) {
+                        if (data.headsTouched.includes(highlightHead)) {
+                            cell.classList.add('head-match');
+                        } else {
+                            cell.classList.add('dim');
+                        }
+                    }
+
+                    if (selectedCoreIdx === coreIdx) cell.classList.add('selected');
+
+                    cell.innerHTML = `<span class="core-idx">${coreIdx}</span><span class="core-work">${data.totalActive}</span>`;
+
+                    cell.addEventListener('mouseenter', (e) => showTooltip(e, data));
+                    cell.addEventListener('mousemove', (e) => positionTooltip(e));
+                    cell.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
+                    cell.addEventListener('click', () => selectCore(coreIdx));
+
+                    grid.appendChild(cell);
+                    cellByIdx.set(coreIdx, cell);
+                }
+            }
+        }
+
+        function showTooltip(e, data) {
+            let text = `Core ${data.coreIdx}  (grid ${data.coreIdx % 12}, ${Math.floor(data.coreIdx / 12)})\n`;
+            text += `Positions: ${data.startPos}–${data.startPos + data.numPositions - 1} (${data.numPositions})\n`;
+            text += `Heads touched: ${data.headsTouched.join(', ')}\n`;
+            text += `─────────────────────────\n`;
+            text += `iter 0 partial: ${data.iterTotals[0]} | iter 2 full: ${data.iterTotals[2]}\n`;
+            text += `iter 1 skip:    ${data.iterTotals[1]} | iter 3 skip: ${data.iterTotals[3]}\n`;
+            text += `Total active K-chunks: ${data.totalActive}\n`;
+            text += `─────────────────────────\n`;
+            data.positions.forEach(p => {
+                const summary = p.perIter.map(s =>
+                    s.status === 'full' ? 'F32' : s.status === 'partial' ? `P${s.activeKChunks}` : '—'
+                ).join(' ');
+                text += `pos ${String(p.flatPos).padStart(3)}  H${String(p.head).padStart(2)} q${String(p.qChunk).padStart(2)}  [${summary}]\n`;
+            });
+            text += `(format: F32 = full 32/32, Pn = partial n/32, — = skip)`;
+            tooltip.textContent = text;
+            tooltip.style.display = 'block';
+            positionTooltip(e);
+        }
+        function positionTooltip(e) {
+            tooltip.style.left = (e.pageX + 15) + 'px';
+            tooltip.style.top  = (e.pageY + 15) + 'px';
+        }
+
+        // ============================================================
+        // DETAIL PANEL
+        // ============================================================
+        function renderDetail(data) {
+            const panel = document.getElementById('detail-panel');
+            const x = data.coreIdx % 12, y = Math.floor(data.coreIdx / 12);
+
+            let html = `
+                <h3 style="margin-top: 0;">Core ${data.coreIdx} — grid (${x}, ${y})</h3>
+                <div class="summary-stats">
+                    <div class="stat"><div class="label">Positions</div><div class="value">${data.numPositions}</div></div>
+                    <div class="stat"><div class="label">Flat range</div><div class="value">${data.startPos}–${data.startPos + data.numPositions - 1}</div></div>
+                    <div class="stat"><div class="label">Heads touched</div><div class="value">${data.headsTouched.join(', ')}</div></div>
+                    <div class="stat"><div class="label">Total active K</div><div class="value">${data.totalActive}</div></div>
+                    <div class="stat"><div class="label">Max possible</div><div class="value">${data.numPositions * 4 * NUM_INNER_K_CHUNKS}</div></div>
+                </div>
+
+                <h4>Per-position × per-iteration breakdown</h4>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>flat pos</th>
+                            <th>local head</th>
+                            <th>local q_chunk</th>
+                            <th>global Q range</th>
+                            <th>iter 0 (rid=1, KV [4096,8191])</th>
+                            <th>iter 1 (rid=2, KV [8192,12287])</th>
+                            <th>iter 2 (rid=0, KV [0,4095])</th>
+                            <th>iter 3 (rid=3, KV [12288,16383])</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+            `;
+            data.positions.forEach(p => {
+                const { gStart, gEnd } = qChunkGlobalRange(p.qChunk);
+                html += `<tr><td>${p.flatPos}</td><td>${p.head}</td><td>${p.qChunk}</td><td>[${gStart}, ${gEnd}]</td>`;
+                p.perIter.forEach(s => {
+                    const cls = `status-${s.status}`;
+                    const txt = s.status === 'full' ? 'full 32/32' :
+                                s.status === 'partial' ? `partial ${s.activeKChunks}/32` : 'skip';
+                    html += `<td class="${cls}">${txt}</td>`;
+                });
+                html += `</tr>`;
+            });
+            html += `</tbody></table>
+
+                <h4>Per-iteration totals (this core)</h4>
+                <table>
+                    <thead><tr><th>iter</th><th>rid</th><th>KV range</th><th>active inner K-chunks (this core)</th><th>max possible</th></tr></thead>
+                    <tbody>
+            `;
+            RING_ITERS.forEach((it, i) => {
+                const max = data.numPositions * NUM_INNER_K_CHUNKS;
+                const cls = data.iterTotals[i] === 0 ? 'status-skip' :
+                            data.iterTotals[i] === max ? 'status-full' : 'status-partial';
+                html += `<tr><td>${it.iter}</td><td>${it.rid}</td><td>[${it.kvStart}, ${it.kvEnd}]</td>
+                         <td class="${cls}">${data.iterTotals[i]}</td><td>${max}</td></tr>`;
+            });
+            html += `</tbody></table>`;
+
+            panel.innerHTML = html;
+        }
+
+        function selectCore(idx) {
+            selectedCoreIdx = idx;
+            renderGrid();
+            renderDetail(allCoreData[idx]);
+            document.getElementById('detail-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+
+        // ============================================================
+        // ALL-CORES TABLE
+        // ============================================================
+        function renderAllCoresTable() {
+            const tbody = document.getElementById('all-cores-table').querySelector('tbody');
+            tbody.innerHTML = '';
+            allCoreData.forEach(data => {
+                const x = data.coreIdx % 12, y = Math.floor(data.coreIdx / 12);
+                const max = data.numPositions * NUM_INNER_K_CHUNKS;
+
+                // Position decoding string: H6q4, H6q5, ...
+                const decodeStr = data.positions
+                    .map(p => `H${p.head}q${p.qChunk}`)
+                    .join(', ');
+
+                const tr = document.createElement('tr');
+                tr.style.cursor = 'pointer';
+                tr.innerHTML = `
+                    <td><b>${data.coreIdx}</b>${data.numPositions > BASE_CHUNKS_PER_CORE ? ' ★' : ''}</td>
+                    <td>(${x}, ${y})</td>
+                    <td>${data.startPos}–${data.startPos + data.numPositions - 1} (${data.numPositions})</td>
+                    <td style="font-size: 11px;">${decodeStr}</td>
+                    <td>${data.iterTotals[0]} / ${max}</td>
+                    <td>${data.iterTotals[2]} / ${max}</td>
+                    <td><b>${data.totalActive}</b> / ${data.numPositions * 4 * NUM_INNER_K_CHUNKS}</td>
+                `;
+                tr.addEventListener('click', () => selectCore(data.coreIdx));
+                tbody.appendChild(tr);
+            });
+        }
+
+        // ============================================================
+        // HEAD FILTER
+        // ============================================================
+        const headSelect = document.getElementById('head-filter');
+        for (let h = 0; h < PER_DEVICE_NH; h++) {
+            const opt = document.createElement('option');
+            opt.value = h;
+            opt.textContent = `head ${h}`;
+            headSelect.appendChild(opt);
+        }
+
+        // ============================================================
+        // EVENT WIRING
+        // ============================================================
+        document.getElementById('color-mode').addEventListener('change', renderGrid);
+        document.getElementById('head-filter').addEventListener('change', (e) => {
+            highlightHead = parseInt(e.target.value, 10);
+            renderGrid();
+        });
+        document.getElementById('reset-btn').addEventListener('click', () => {
+            selectedCoreIdx = null;
+            highlightHead = -1;
+            headSelect.value = '-1';
+            document.getElementById('color-mode').value = 'work';
+            document.getElementById('detail-panel').innerHTML =
+                '<em>Click a core in the grid above to see its per-position × per-iteration breakdown.</em>';
+            renderGrid();
+        });
+
+        // Initial render
+        renderGrid();
+        renderAllCoresTable();
+
+        // Pre-select core 20 (the one we walked through in first.md)
+        selectCore(20);
+    </script>
+</body>
+</html>
