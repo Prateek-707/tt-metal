@@ -68,9 +68,26 @@ jobs:
           # runtime so that Python can dlopen the extension module.  We set it
           # here — not at workflow level — to avoid corrupting other processes.
           if [ "${{ inputs.build-type }}" = "ASan" ]; then
-            ASAN_LIB=$(clang -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null || \
-                       clang -print-file-name=libasan.so 2>/dev/null || \
-                       find /usr -name "libclang_rt.asan*.so" 2>/dev/null | head -1)
+            # The container has clang-20 (versioned), not an unversioned 'clang' symlink.
+            # clang -print-file-name always exits 0: it returns the full path if found,
+            # or echoes the bare filename back if not. We must check for an absolute path.
+            ASAN_LIB=""
+            for candidate in \
+              "$(clang-20 -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null)" \
+              "$(clang-20 -print-file-name=libclang_rt.asan.so 2>/dev/null)" \
+              "$(find /usr -name 'libclang_rt.asan*.so' -type f 2>/dev/null | head -1)"; do
+              if [ -f "$candidate" ]; then
+                ASAN_LIB="$candidate"
+                break
+              fi
+            done
+            if [ -z "$ASAN_LIB" ]; then
+              echo "::error::Could not find ASan runtime library. Tried clang-20 -print-file-name and find."
+              echo "Available libclang_rt files:"
+              find /usr -name "libclang_rt.*" -type f 2>/dev/null || true
+              exit 1
+            fi
+            echo "Using ASan runtime: $ASAN_LIB"
             export LD_PRELOAD="$ASAN_LIB"
             export ASAN_OPTIONS="detect_leaks=0:symbolize=1:abort_on_error=0"
           fi
