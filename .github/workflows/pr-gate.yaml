@@ -219,7 +219,7 @@ jobs:
     with:
       docker-image: ${{ needs.asan-build.outputs.ci-test-docker-image }}
       wheel-artifact-name: ${{ needs.asan-build.outputs.wheel-artifact-name }}
-      build-type: asan
+      build-type: ASan
 
   metalium-examples:
     needs: [ asan-build, find-changed-files ]

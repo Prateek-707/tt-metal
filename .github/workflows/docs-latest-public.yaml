@@ -14,7 +14,7 @@ on:
         required: true
         type: string
       build-type:
-        description: 'Build type used to produce the wheel (Release or asan). If asan, LD_PRELOAD is set when importing ttnn.'
+        description: 'Build type used to produce the wheel (Release or ASan). If ASan, LD_PRELOAD is set when importing ttnn.'
         required: false
         type: string
         default: 'Release'
@@ -67,7 +67,7 @@ jobs:
           # When the wheel was built with ASan, we must LD_PRELOAD the ASan
           # runtime so that Python can dlopen the extension module.  We set it
           # here — not at workflow level — to avoid corrupting other processes.
-          if [ "${{ inputs.build-type }}" = "asan" ]; then
+          if [ "${{ inputs.build-type }}" = "ASan" ]; then
             ASAN_LIB=$(clang -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null || \
                        clang -print-file-name=libasan.so 2>/dev/null || \
                        find /usr -name "libclang_rt.asan*.so" 2>/dev/null | head -1)
