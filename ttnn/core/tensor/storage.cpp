@@ -61,7 +61,7 @@ HostStorage::HostStorage(DistributedHostBuffer buffer) : tensor(create_dummy_hos
 HostStorage::HostStorage(HostTensor tensor) : tensor(std::move(tensor)) {}
 
 HostStorage::HostStorage(const HostStorage& other, TensorSpec spec, TensorTopology topology) :
-    tensor(HostTensor(other.buffer(), std::move(spec), std::move(topology))) {}
+    tensor(other.tensor, std::move(spec), std::move(topology)) {}
 
 HostStorage::HostStorage(HostStorage&& other, TensorSpec spec, TensorTopology topology) :
     tensor(HostTensor(std::move(other.tensor), std::move(spec), std::move(topology))) {}

@@ -7,32 +7,46 @@
 
 namespace tt::tt_metal {
 
+// Ref-counted wrapper: PinnedMemoryCache entries are released only when
+// the last HostTensorImpl sharing a buffer is destroyed.
+struct SharedDistributedHostBuffer {
+    DistributedHostBuffer buffer;
+
+    explicit SharedDistributedHostBuffer(DistributedHostBuffer buf) : buffer(std::move(buf)) {}
+
+    ~SharedDistributedHostBuffer() { experimental::PinnedMemoryCache::instance().release(buffer); }
+
+    SharedDistributedHostBuffer(const SharedDistributedHostBuffer&) = delete;
+    SharedDistributedHostBuffer& operator=(const SharedDistributedHostBuffer&) = delete;
+};
+
 class HostTensorImpl {
 public:
     HostTensorImpl(DistributedHostBuffer buffer, TensorSpec spec, TensorTopology topology) :
-        buffer_(std::move(buffer)), spec_(std::move(spec)), topology_(std::move(topology)) {}
+        shared_buffer_(std::make_shared<SharedDistributedHostBuffer>(std::move(buffer))),
+        spec_(std::move(spec)),
+        topology_(std::move(topology)) {}
+
+    // Share the buffer (incrementing refcount) but use different spec/topology.
+    HostTensorImpl(
+        std::shared_ptr<SharedDistributedHostBuffer> shared_buffer, TensorSpec spec, TensorTopology topology) :
+        shared_buffer_(std::move(shared_buffer)), spec_(std::move(spec)), topology_(std::move(topology)) {}
 
     HostTensorImpl(const HostTensorImpl& other) = default;
     HostTensorImpl(HostTensorImpl&& other) noexcept = default;
     HostTensorImpl& operator=(const HostTensorImpl& other) = default;
     HostTensorImpl& operator=(HostTensorImpl&& other) noexcept = default;
-    ~HostTensorImpl() { experimental::PinnedMemoryCache::instance().release(buffer_); }
+    ~HostTensorImpl() = default;
 
-    // Two step construction for HostTensor,
-    // for transiet purpose.
-    HostTensorImpl(HostTensorImpl&& other, TensorSpec spec, TensorTopology topology) :
-        buffer_(std::move(other.buffer_)), spec_(std::move(spec)), topology_(std::move(topology)) {}
-
-    const DistributedHostBuffer& buffer() const& { return buffer_; }
-    DistributedHostBuffer& buffer() & { return buffer_; }
-    DistributedHostBuffer buffer() const&& { return buffer_; }
-    DistributedHostBuffer take_buffer() { return std::move(buffer_); }
+    const DistributedHostBuffer& buffer() const& { return shared_buffer_->buffer; }
+    DistributedHostBuffer& buffer() & { return shared_buffer_->buffer; }
+    const std::shared_ptr<SharedDistributedHostBuffer>& shared_buffer() const { return shared_buffer_; }
     const TensorSpec& spec() const { return spec_; }
     const TensorTopology& topology() const { return topology_; }
     void update_topology(TensorTopology topology) { topology_ = std::move(topology); }
 
 private:
-    DistributedHostBuffer buffer_;
+    std::shared_ptr<SharedDistributedHostBuffer> shared_buffer_;
     TensorSpec spec_;
     TensorTopology topology_;
 };
@@ -60,7 +74,13 @@ HostTensor::HostTensor(HostBuffer buffer, TensorSpec spec, TensorTopology topolo
 
 HostTensor::HostTensor(HostTensor&& other, TensorSpec spec, TensorTopology topology) {
     TT_FATAL(other.impl != nullptr, "Cannot move from a default-constructed or moved-from HostTensor.");
-    impl = std::make_unique<HostTensorImpl>(std::move(*other.impl), std::move(spec), std::move(topology));
+    impl = std::make_unique<HostTensorImpl>(other.impl->shared_buffer(), std::move(spec), std::move(topology));
+    other.impl.reset();
+}
+
+HostTensor::HostTensor(const HostTensor& other, TensorSpec spec, TensorTopology topology) {
+    TT_FATAL(other.impl != nullptr, "Cannot copy from a default-constructed or moved-from HostTensor.");
+    impl = std::make_unique<HostTensorImpl>(other.impl->shared_buffer(), std::move(spec), std::move(topology));
 }
 
 HostTensor::HostTensor(const HostTensor& other) :
@@ -82,11 +102,6 @@ HostTensor& HostTensor::operator=(HostTensor&& other) noexcept {
 }
 
 HostTensor::~HostTensor() = default;
-
-DistributedHostBuffer HostTensor::take_host_buffer() {
-    TT_ASSERT(impl != nullptr, "HostTensor is in a default constructed state");
-    return impl->take_buffer();
-}
 
 const TensorSpec& HostTensor::tensor_spec() const {
     TT_ASSERT(impl != nullptr, "HostTensor is in default constructed state.");

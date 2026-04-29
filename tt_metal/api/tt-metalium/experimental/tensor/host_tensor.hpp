@@ -83,6 +83,12 @@ public:
      */
     HostTensor(HostTensor&& other, TensorSpec spec, TensorTopology topology);
 
+    /**
+     * Copy constructor with new spec and topology.
+     * Shares the underlying buffer with other (ref-counted) but uses the provided spec/topology.
+     */
+    HostTensor(const HostTensor& other, TensorSpec spec, TensorTopology topology);
+
     ~HostTensor();
 
     /**
@@ -191,12 +197,6 @@ public:
     // We need to maintain invariant of this buffer.
     // Giving out mutable reference allows user to assign into it.
     DistributedHostBuffer& buffer();
-
-    /**
-     * Moves the DistributedHostBuffer out of the HostTensor's storage, leaving
-     * the storage in a moved-from state.
-     */
-    DistributedHostBuffer take_host_buffer();
 
     // Derivables:
 

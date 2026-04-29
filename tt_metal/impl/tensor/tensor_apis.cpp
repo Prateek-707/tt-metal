@@ -108,10 +108,6 @@ void enqueue_read_tensor(
     auto mesh_buffer = device_tensor.mesh_buffer_invariant_breaking();
     auto* device = mesh_buffer->device();
 
-    // Move the buffer out so the old HostTensor's destructor does not evict
-    // PinnedMemoryCache entries for these addresses.
-    DistributedHostBuffer old_host_buffer = host_tensor.take_host_buffer();
-
     DistributedHostBuffer dst_distributed_host_buffer = DistributedHostBuffer::create(device->get_view());
     const size_t expected_size_bytes = device_tensor.tensor_spec().compute_packed_buffer_size_bytes();
 
@@ -119,7 +115,7 @@ void enqueue_read_tensor(
     std::vector<distributed::MeshCoordinate> coords(all_coords.begin(), all_coords.end());
     for (const auto& coord : coords) {
         dst_distributed_host_buffer.emplace_shard(coord, [&]() {
-            auto host_buffer = old_host_buffer.get_shard(coord);
+            auto host_buffer = host_tensor.buffer().get_shard(coord);
             TT_FATAL(host_buffer.has_value(), "Host shard for device shard {} is not populated.", coord);
             TT_FATAL(
                 host_buffer->view_bytes().size() == expected_size_bytes,
