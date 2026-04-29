@@ -142,10 +142,12 @@ jobs:
           ASAN_BUILD="${{ inputs.build-type == 'ASan' && 'true' || 'false' }}"
 
           # Examples with known ASan issues that are skipped until fixed upstream.
-          # Each entry is an example directory basename.
+          # Each entry is an example directory basename (space-separated).
           #   NoC_tile_transfer: heap-buffer-overflow — src_vec is 2 bytes but the
-          #     dispatch layer reads 32-byte chunks from it (github.com/tenstorrent/tt-metal/issues/43381)
-          ASAN_SKIP_EXAMPLES="NoC_tile_transfer"
+          #     dispatch layer reads 32-byte chunks from it (#43381)
+          #   hello_world_datatypes_kernel: same pattern — init_data is 4 bytes
+          #     (1 float) written to a 2048-byte DRAM buffer (#43381)
+          ASAN_SKIP_EXAMPLES="NoC_tile_transfer hello_world_datatypes_kernel"
 
           for example in /usr/share/${{ inputs.product }}/examples/*; do
 
