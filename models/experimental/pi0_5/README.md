@@ -1,14 +1,14 @@
-# PI0 Model for Tenstorrent
+# Pi0.5 Model for Tenstorrent
 
-PI0 (Physical Intelligence Zero) is a vision-language-action model for robotics
-that combines a vision encoder, language model, and action expert for end-to-end
-robot control.
+Pi0.5 is a vision-language-action model for robotics from Physical Intelligence,
+extending Pi0 with Adaptive RMSNorm (adaRMS) conditioning in the action expert.
+This implementation runs on Tenstorrent Blackhole (p150a) using TTNN.
 
 ## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                              PI0 Model                                  │
+│                             Pi0.5 Model                                 │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
 │  ┌─────────────────────────────────────┐   ┌──────────────────────────┐│
@@ -74,21 +74,32 @@ robot control.
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Key architectural details:**
+**Key architectural details (Pi0.5 vs Pi0):**
 - **Shared Attention**: VLM and Expert share K,V tensors (concatenated), but have separate Q and MLPs
 - **Flow Matching**: Iterative denoising from pure noise to actions over 10 steps
 - **Dual Experts**: VLM (2B) processes images+language, Expert (300M) processes actions
+- **adaRMS**: Expert transformer blocks use Adaptive RMSNorm conditioned on timestep embedding: `dense(cond) → (scale, shift, gate)`
+- **Gated Residuals**: `x + y * gate` instead of plain residual in expert blocks
+- **Separate Time MLP**: Timestep embedding processed by a dedicated MLP (replaces fused action-time MLP from Pi0)
+- **No State Projection Token**: State is not projected as a separate token
+
+## Performance (Tenstorrent Blackhole p150a)
+
+| Config | Latency | Throughput | PCC vs CPU |
+|--------|---------|------------|------------|
+| 10-step (2CQ + Trace) | 184.4 ms | 271 actions/sec | 0.9978 |
+| 5-step  (2CQ + Trace) | 137.1 ms | 365 actions/sec | 0.9934 |
 
 ## Directory Structure
 
 ```
-pi0/
+pi0_5/
 ├── common/                     # Shared configs and utilities
 │   ├── configs.py              # Model configurations
 │   ├── weight_loader.py        # Checkpoint loading
 │   └── utils.py                # Common utilities
 ├── reference/                  # PyTorch reference implementation
-│   ├── torch_pi0_model.py      # Main PI0 model
+│   ├── torch_pi0_model.py      # Main Pi0.5 model
 │   ├── torch_paligemma.py      # PaliGemma backbone
 │   ├── torch_siglip.py         # SigLIP vision tower
 │   ├── torch_gemma.py          # Gemma attention/MLP
@@ -96,7 +107,7 @@ pi0/
 │   ├── torch_suffix.py         # Suffix embedding
 │   └── torch_denoise.py        # Denoising logic
 ├── tt/                         # TTNN implementation
-│   ├── ttnn_pi0_model.py       # Main PI0 model (TTNN)
+│   ├── ttnn_pi0_model.py       # Main Pi0.5 model (TTNN)
 │   ├── ttnn_paligemma.py       # PaliGemma backbone (TTNN)
 │   ├── ttnn_siglip.py          # SigLIP vision tower (TTNN)
 │   ├── ttnn_gemma.py           # Gemma attention/MLP (TTNN)
