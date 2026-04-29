@@ -13,6 +13,11 @@ on:
       wheel-artifact-name:
         required: true
         type: string
+      build-type:
+        description: 'Build type used to produce the wheel (Release or asan). If asan, LD_PRELOAD is set when importing ttnn.'
+        required: false
+        type: string
+        default: 'Release'
       dry-run:
         required: false
         type: boolean
@@ -59,6 +64,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          # When the wheel was built with ASan, we must LD_PRELOAD the ASan
+          # runtime so that Python can dlopen the extension module.  We set it
+          # here — not at workflow level — to avoid corrupting other processes.
+          if [ "${{ inputs.build-type }}" = "asan" ]; then
+            ASAN_LIB=$(clang -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null || \
+                       clang -print-file-name=libasan.so 2>/dev/null || \
+                       find /usr -name "libclang_rt.asan*.so" 2>/dev/null | head -1)
+            export LD_PRELOAD="$ASAN_LIB"
+            export ASAN_OPTIONS="detect_leaks=0:symbolize=1:abort_on_error=0"
+          fi
           ./tests/scripts/run_build_docs.sh
       - name: Prepare artifact - move output
         run: |
