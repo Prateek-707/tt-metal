@@ -15,6 +15,11 @@ on:
       product:
         required: true
         type: string
+      build-type:
+        description: 'Build type of the installed packages (Release or ASan). When ASan, the ASan runtime is installed and LD_PRELOAD is set.'
+        required: false
+        type: string
+        default: 'Release'
 
 jobs:
   sdk-examples:
@@ -48,6 +53,19 @@ jobs:
           set -euo pipefail
           apt update
           DEBIAN_FRONTEND=noninteractive TZ=UTC apt install -y -q libprotobuf-dev # this is being installed for testing dependency conflicts with protobuf
+
+          # ASan-instrumented shared libraries need the ASan runtime at load time.
+          # The basic-dev image doesn't ship clang, so install the runtime package.
+          if [ "${{ inputs.build-type }}" = "ASan" ]; then
+            DEBIAN_FRONTEND=noninteractive apt install -y -q \
+              software-properties-common wget gnupg
+            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | apt-key add -
+            echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" \
+              > /etc/apt/sources.list.d/llvm-20.list
+            apt update
+            DEBIAN_FRONTEND=noninteractive apt install -y -q clang-20 libclang-rt-20-dev
+          fi
+
           apt install -y ./pkgs/tt-metalium_*.deb ./pkgs/tt-metalium-jit_*.deb ./pkgs/tt-metalium-dev_*.deb
 
           if [ "${{ inputs.product }}" == "tt-metalium" ]; then
@@ -57,6 +75,33 @@ jobs:
             apt install -y ./pkgs/tt-nn_*.deb ./pkgs/tt-nn-dev_*.deb ./pkgs/tt-nn-examples_*.deb
           fi
 
+      - name: Set up ASan environment
+        if: inputs.build-type == 'ASan'
+        run: |
+          set -euo pipefail
+          # Locate the ASan runtime — needed for LD_PRELOAD when running
+          # executables linked against ASan-instrumented shared libraries.
+          ASAN_LIB=""
+          for candidate in \
+            "$(clang-20 -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null)" \
+            "$(clang-20 -print-file-name=libclang_rt.asan.so 2>/dev/null)" \
+            "$(find /usr -name 'libclang_rt.asan*.so' -type f 2>/dev/null | head -1)"; do
+            if [ -f "$candidate" ]; then
+              ASAN_LIB="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ASAN_LIB" ]; then
+            echo "::error::Could not find ASan runtime library"
+            find /usr -name "libclang_rt.*" -type f 2>/dev/null || true
+            exit 1
+          fi
+          echo "Using ASan runtime: $ASAN_LIB"
+          echo "ASAN_LIB=$ASAN_LIB" >> "$GITHUB_ENV"
+          echo "LD_PRELOAD=$ASAN_LIB" >> "$GITHUB_ENV"
+          echo "ASAN_OPTIONS=detect_leaks=0:color=always" >> "$GITHUB_ENV"
+          echo "LSAN_OPTIONS=suppressions=/usr/share/tt-metalium/lsan.supp" >> "$GITHUB_ENV"
+
       - name: Run examples
         id: test
         timeout-minutes: 15
@@ -64,10 +109,17 @@ jobs:
           TT_METAL_HOME: /usr/libexec/tt-metalium # TODO: Need to get away from env vars!
           TT_METAL_WATCHER: 5
           TT_METAL_WATCHER_TEST_MODE: 1
-          CC: gcc-12
-          CXX: g++-12
+          CC: ${{ inputs.build-type == 'ASan' && 'clang-20' || 'gcc-12' }}
+          CXX: ${{ inputs.build-type == 'ASan' && 'clang++-20' || 'g++-12' }}
         run: |
           set -euo pipefail
+
+          CMAKE_EXTRA_ARGS=""
+          if [ "${{ inputs.build-type }}" = "ASan" ]; then
+            # The installed libs are ASan-instrumented; the examples must be too.
+            CMAKE_EXTRA_ARGS="-DCMAKE_C_FLAGS=-fsanitize=address -DCMAKE_CXX_FLAGS=-fsanitize=address -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address"
+          fi
+
           for example in /usr/share/${{ inputs.product }}/examples/*; do
 
             example_name=$(basename "$example")
@@ -75,7 +127,7 @@ jobs:
             # Yeah, others thought so, too. https://github.com/actions/toolkit/issues/1001
             echo "::group::${example_name} - build"
             cd `mktemp -d`
-            cmake -G Ninja -S "$example" -B .
+            cmake -G Ninja -S "$example" -B . $CMAKE_EXTRA_ARGS
             cmake --build .
             echo "::endgroup::"
 
