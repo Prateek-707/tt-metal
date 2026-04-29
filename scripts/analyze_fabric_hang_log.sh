@@ -41,7 +41,7 @@ echo ""
 echo "=== TIMELINE (fabric-relevant, deduplicated, relative seconds) ==="
 grep -E '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+' "$CLEAN" | \
 grep -E '(info|warning|error)' | \
-grep -iE '(Phase|edm_status|quiesce|fabric|TERMINATE|wait_for|configure_fabric|write_launch|ENTRY|Pass [0-9]|health|AllGather|READY_FOR_TRAFFIC|summary|pre-init|stale|corrupt|skipping|Timeout|read failed|cancel|launch_msg|newly.dead|newly_dead|initialized)' | \
+grep -iE '(Phase|edm_status|quiesce|fabric|TERMINATE|wait_for|configure_fabric|write_launch|ENTRY|Pass[- ][0-9]|Pass-0|health|AllGather|READY_FOR_TRAFFIC|summary|pre-init|pre-launch|stale|corrupt|skipping|Timeout|read failed|cancel|launch_msg|newly.dead|newly_dead|initialized|deferred|degraded|FIX AB extension|FIX AC|FIX AE|FIX AJ|FIX AK|FIX AL|FIX AM|FIX AN|FIX AQ|FIX AT|FIX AU|FIX AV|FIX AW|FIX AX|FIX AY|FIX AZ|FIX BA|FIX NS|FIX NT|FIX NU|FIX NX|FIX NY|FIX X|teardown:.*relay|post_teardown:.*FIX|canary|force.reset|NOT ready after|UMD ready after|marking dead|relay confirmed dead|relay-dead|relay-broken non-MMIO|deferred.*ERISC|restored relay|STARTED early.exit|skipping Phase 5b|Pass-0 timeout.*handshake|master chan.*FIX AS|edm_status_address.*sentinel|ROM postcode|channels_not_ready_for_traffic|STARTED.*adding.*relay_broken|fabric_teardown_timed_out.*set|wait_for_non_mmio_flush.*threw|mark_relay_broken.*close_device|Marking relay broken|topology discovery|redundant.*topology|Physical chip id not found|EthCoord.*missing|chip_locations.*incomplete|Captured EthCoord.*MMIO|EthCoord.*FIX NT|EthCoord.*FIX NU|relay already known broken|relay_broken_chips|non-base firmware running|training status will never be written|ETH_TRAIN_STATUS_ADDR)' | \
 grep -viE '(hugepage|bind_area|motherboard|topology_mapper|num_routing_planes|errno|hwloc|cpuset)' | \
 python3 -c "
 import sys, re
@@ -110,29 +110,32 @@ echo ""
 
 # ─── PHASES ───
 echo "=== PHASES ==="
-grep -iE 'Phase [0-9]' "$CLEAN" | \
-grep -iE '(info|warning|error).*(Metal|Test)' | \
+grep -iE 'Phase [0-9]|Pass-0|SUMMARY|teardown: FIX AC|FIX AB extension|FIX AE|FIX AJ|FIX AK|FIX AL|FIX AM|FIX AN|FIX AQ|FIX AT|FIX AU|FIX AV|FIX AW|FIX AX|FIX AY|FIX AZ|FIX BA|FIX NS|FIX NT|FIX NU|FIX NX|FIX NY|FIX X|post_teardown:.*FIX AB|pre-launch|deferred|degraded|STARTED early.exit|skipping Phase 5b|Pass-0 timeout.*handshake|master chan.*FIX AS|edm_status_address.*sentinel|ROM postcode|channels_not_ready_for_traffic|STARTED.*adding.*relay_broken|fabric_teardown_timed_out.*set|wait_for_non_mmio_flush.*threw|Marking relay broken|Physical chip id not found|Captured EthCoord.*MMIO|relay already known broken|non-base firmware running|ETH_TRAIN_STATUS_ADDR' "$CLEAN" | \
+grep -iE '(info|warning|error).*(Metal|Test|Always)' | \
 python3 -c "
-import sys, re
+import sys, re, signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 seen = set()
 for line in sys.stdin:
     line = line.rstrip()
-    msg = re.sub(r'^.*\|\s*(Metal|Test)\s*\|\s*', '', line)
+    msg = re.sub(r'^.*\|\s*(Metal|Test|Always)\s*\|\s*', '', line)
     msg = msg.replace('quiesce_and_restart_fabric_workers: ', '')
     msg = msg.replace('wait_for_fabric_workers_ready: ', '')
+    msg = msg.replace('launch_eth_cores_for_quiesce: ', 'launch_eth: ')
     # Dedup
     key = re.sub(r'Device \d+', 'Dev N', msg)
     key = re.sub(r'eth_chan \d+', 'eth_chan N', key)
     key = re.sub(r'chan \d+', 'chan N', key)
     key = re.sub(r'logical \([^)]+\)', 'logical (N,N)', key)
-    is_important = bool(re.search(r'(complete|entering|skip|failed|timeout|deadbeef|summary)', msg, re.I))
+    key = re.sub(r'0x[0-9a-fA-F]+', '0xNN', key)
+    is_important = bool(re.search(r'(complete|entering|skip|failed|timeout|deadbeef|SUMMARY|Pass-0.*complete|deferred|degraded|FIX AC|FIX AB extension|teardown_timed_out)', msg, re.I))
     if not is_important and key in seen:
         continue
     seen.add(key)
     if len(msg) > 140:
         msg = msg[:137] + '...'
     print(msg)
-" | head -50
+" | head -50 || true
 echo ""
 
 # ─── EDM STATUS VALUES ───
@@ -196,7 +199,9 @@ echo ""
 
 # ─── NEWLY DEAD CHANNELS ───
 echo "=== NEWLY DEAD CHANNELS ==="
-grep -E 'newly.dead|newly_dead|dead.*channel|channel.*dead|configure_fabric_cores.*newly.dead' "$CLEAN" 2>/dev/null | \
+# Also capture FIX AS Pass-0 "marking dead" messages (the log text uses "marking dead"
+# rather than "newly_dead", but the semantic meaning is identical)
+grep -E 'newly.dead|newly_dead|dead.*channel|channel.*dead|configure_fabric_cores.*newly.dead|marking dead.*skipping launch|Pass-0.*marking dead' "$CLEAN" 2>/dev/null | \
 grep -iE '(info|warning|error)' | \
 python3 -c "
 import sys, re, signal
@@ -595,22 +600,22 @@ fix_pa_events = []
 per_device_cores = collections.defaultdict(set)
 
 for line in lines:
-    if re.search(r'Timeout \(500 ms\) waiting for physical cores', line):
-        msg = re.sub(r'^.*\|\s*(Metal|Test|Fabric|Always|critical)\s*\|\s*', '', line).rstrip()
+    if re.search(r'Timeout \\(500 ms\\) waiting for physical cores', line):
+        msg = re.sub(r'^.*\\|\\s*(Metal|Test|Fabric|Always|critical)\\s*\\|\\s*', '', line).rstrip()
         timeout_events.append(msg[:140])
-        dev_m = re.search(r'Device (\d+):', msg)
+        dev_m = re.search(r'Device (\\d+):', msg)
         cores_m = re.search(r'finish: ([0-9, -]+)', msg)
         if dev_m and cores_m:
             dev = dev_m.group(1)
             cores = cores_m.group(1).strip()
             per_device_cores[dev].add(cores)
-    elif re.search(r'Force-resetting stale ETH cores on device \d+ to prevent', line):
-        msg = re.sub(r'^.*\|\s*(Metal|Test|Fabric|Always)\s*\|\s*', '', line).rstrip()
+    elif re.search(r'Force-resetting stale ETH cores on device \\d+ to prevent', line):
+        msg = re.sub(r'^.*\\|\\s*(Metal|Test|Fabric|Always)\\s*\\|\\s*', '', line).rstrip()
         force_reset_events.append(msg[:140])
     elif re.search(r'FIX AQ.*Failed to init remote device', line):
         fix_aq_events.append(line.rstrip())
     elif re.search(r'FIX PA|erisc_app_still_running.*force.reset|fw_launch_addr.*cleared', line, re.I):
-        msg = re.sub(r'^.*\|\s*(Metal|Test|Fabric|Always)\s*\|\s*', '', line).rstrip()
+        msg = re.sub(r'^.*\\|\\s*(Metal|Test|Fabric|Always)\\s*\\|\\s*', '', line).rstrip()
         fix_pa_events.append(msg[:140])
 
 total_cascades = len(timeout_events)
@@ -633,7 +638,7 @@ else:
         print(f'  FIX PA mitigation active ({len(fix_pa_events)} event(s)):')
         seen = set()
         for msg in fix_pa_events:
-            key = re.sub(r'\d+', 'N', msg)
+            key = re.sub(r'\\d+', 'N', msg)
             if key not in seen:
                 seen.add(key)
                 print(f'    {msg}')
@@ -668,7 +673,7 @@ for line in sys.stdin:
     if key not in seen:
         seen.add(key)
         print(msg)
-" | head -25
+" | head -25 || true
 echo ""
 
 # ─── OPERATION TIMEOUT EVENTS ───
@@ -719,7 +724,7 @@ echo ""
 
 # ─── LAST 50 LINES ───
 echo "=== LAST 50 LINES (before cancel/cleanup) ==="
-CANCEL_LINE=$(grep -n 'operation was canceled' "$CLEAN" | head -1 | cut -d: -f1)
+CANCEL_LINE=$(grep -n 'operation was canceled' "$CLEAN" | head -1 | cut -d: -f1 || true)
 if [[ -n "$CANCEL_LINE" && "$CANCEL_LINE" -gt 0 ]]; then
     START=$((CANCEL_LINE - 50))
     [[ $START -lt 1 ]] && START=1
@@ -741,8 +746,8 @@ echo ""
 
 # ─── SUMMARY ───
 echo "=== SUMMARY ==="
-RUNNER=$(grep -m1 "Runner name:" "$CLEAN" | sed "s/^.*Runner name: //" | tr -d "'" | xargs)
-JOB=$(grep -m1 "Complete job name:" "$CLEAN" | sed "s/^.*Complete job name: //" | xargs)
+RUNNER=$(grep -m1 "Runner name:" "$CLEAN" | sed "s/^.*Runner name: //" | tr -d "'" | xargs || true)
+JOB=$(grep -m1 "Complete job name:" "$CLEAN" | sed "s/^.*Complete job name: //" | xargs || true)
 CANCEL_TS=$(grep -m1 'operation was canceled' "$CLEAN" | grep -oE '^[0-9-]*T[0-9:]*' || echo "unknown")
 
 LAST_METAL_TS=$(grep -E '(info|warning).*Metal' "$CLEAN" | tail -1 | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | head -1 || echo "unknown")
@@ -752,7 +757,7 @@ P5B_FAILS=$(grep -c 'Phase 5b.*read failed' "$CLEAN" 2>/dev/null || true)
 P5B_FAILS=${P5B_FAILS:-0}
 P5B_SKIP=$(grep -c 'Phase 5b.*skipping' "$CLEAN" 2>/dev/null || true)
 P5B_SKIP=${P5B_SKIP:-0}
-PROBLEM_DEVS=$(grep -iE '(read failed|Timeout|0xDEAD5B5B|0xDEADECE7|deadbeef)' "$CLEAN" | grep -oE 'Device [0-9]+' | sort -u | tr '\n' ', ' | sed 's/,\s*$//')
+PROBLEM_DEVS=$(grep -iE '(read failed|Timeout|0xDEAD5B5B|0xDEADECE7|deadbeef)' "$CLEAN" | grep -oE 'Device [0-9]+' | sort -u | tr '\n' ', ' | sed 's/,\s*$//' || true)
 
 HANG_DUR="unknown"
 if [[ "$CANCEL_TS" != "unknown" && "$LAST_METAL_TS" != "unknown" ]]; then
@@ -764,24 +769,85 @@ if [[ "$CANCEL_TS" != "unknown" && "$LAST_METAL_TS" != "unknown" ]]; then
 fi
 
 # Detect which failure patterns are present, then emit a targeted diagnosis.
+HAS_DISPATCH_CASCADE=$(grep -c 'Timeout (500 ms) waiting for physical cores' "$CLEAN" 2>/dev/null || echo 0)
 HAS_RELAY_BROKEN=$(grep -c 'relay.*path.*broken\|fabric_relay_path_broken_' "$CLEAN" 2>/dev/null || echo 0)
 HAS_P4_TIMEOUT=$(grep -cE 'Phase 4.*TIMEOUT|Phase 4.*timeout|MUX.*timeout|Timeout.*MUX|Timeout.*MUX READY_FOR_TRAFFIC|MUX READY_FOR_TRAFFIC.*[Tt]imeout|Timeout waiting for fabric MUX' "$CLEAN" 2>/dev/null || echo 0)
 HAS_EXCEPTION=$(grep -cE 'TT_THROW|TT_FATAL|Fatal|Abort' "$CLEAN" 2>/dev/null || echo 0)
 HAS_FORCE_RESET=$(grep -c 'assert_risc_reset_at_core\|force.reset' "$CLEAN" 2>/dev/null || echo 0)
-HAS_DISPATCH_CASCADE=$(grep -c 'Timeout (500 ms) waiting for physical cores' "$CLEAN" 2>/dev/null || echo 0)
 FIX_Z=$(grep -c 'is_fabric_relay_path_broken\|relay.*broken.*completion_queue\|CQ.*relay.*broken' "$CLEAN" 2>/dev/null || echo 0)
 FIX_AB=$(grep -cE 'hard-reset.*MMIO|RiscFirmwareInitializer.*teardown|MMIO ETH.*reset|fabric_teardown_timed_out_.*set.*device|FIX AB extension' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AB extension: post_teardown flag that quiesce timed out; triggers Step 5 FIX AC reset
+FIX_AB_EXT=$(grep -cE 'FIX AB extension|post_teardown.*FIX AB|fabric_teardown_timed_out.*set.*hard-reset|teardown: FIX AC \(timeout-only\)' "$CLEAN" 2>/dev/null || echo 0)
 FIX_AD=$(grep -cE 'rescue_stuck_dispatch_cores.*hard.*reset|hard BRISC reset|performing hard BRISC reset' "$CLEAN" 2>/dev/null || echo 0)
 FIX_W=$(grep -cE 'FIX W|Phase 5b.*all.*truly.*unhealthy.*stuck at 0x0|all.*dead.*clean return' "$CLEAN" 2>/dev/null || echo 0)
 FIX_AA=$(grep -ciE 'FIX AA|relay path broken.*skipping AllGather|skipping AllGather' "$CLEAN" 2>/dev/null || echo 0)
 FIX_V=$(grep -cE 'FIX V|Setting fabric_relay_path_broken_=true to skip relay ops in subsequent quiesce|Phase 5.*timeout.*0x0.*non-MMIO|status still 0x0 on non-MMIO device' "$CLEAN" 2>/dev/null || echo 0)
 RELAY_RESTORED=$(grep -c 'relay-broken flag reset by configure_fabric' "$CLEAN" 2>/dev/null || echo 0)
+# FIX-1: MMIO device Phase 5 timeout now also sets fabric_relay_path_broken_ (removed !is_mmio_capable() guard)
+FIX_1_MMIO=$(grep -cE 'Setting fabric_relay_path_broken_=true|Phase 5.*timeout.*0x0.*MMIO|fabric_relay_path_broken_.*MMIO' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AS: Pass-0 canary poll events (per-channel polling before write_launch_msg)
+FIX_AS_PASS0=$(grep -cE 'Pass-0 \(FIX AS\)|Pass-0 \(FIX AR\+AS\) complete' "$CLEAN" 2>/dev/null || echo 0)
+# FIX_AS_TIMEOUT: actual log messages are "NOT ready after ... marking dead" and
+# "did NOT reach UMD ready after ... marking dead, skipping launch"
+FIX_AS_TIMEOUT=$(grep -cE 'Pass-0.*NOT ready after|Pass-0.*did NOT reach.*UMD ready|Pass-0.*marking dead|canary not seen' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AC: teardown MMIO ETH reset events
+FIX_AC_FIRES=$(grep -cE 'FIX AC' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AU: relay-broken non-MMIO channels bypassed poll loop (FIX AU #42429)
+FIX_AU_FIRES=$(grep -cE 'FIX AU|bypassed the poll loop.*relay-broken' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AX: relay-confirmed-dead non-MMIO channels skipped assert_risc_reset
+FIX_AX_FIRES=$(grep -cE 'FIX AX|relay confirmed dead.*skipping assert_risc_reset' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AJ: relay path confirmed dead during assert_risc_reset (marks relay_dead_devices)
+FIX_AJ_FIRES=$(grep -cE 'FIX AJ|relay path confirmed dead during force-reset' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AK (FabricFirmware): transitive relay guard — skipping l1_barrier for ALL non-MMIO
+FIX_AK_FIRES=$(grep -cE 'relay-dead device.*confirmed.*skipping l1_barrier.*FIX AK|FIX AK.*skipping l1_barrier' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AQ: secondary edm_status_address sentinel poll after FIX AR heartbeat poll
+FIX_AQ_FIRES=$(grep -cE 'FIX AQ' "$CLEAN" 2>/dev/null || echo 0)
+FIX_AQ_TIMEOUT=$(grep -cE 'FIX AQ.*ROM postcode.*after.*ms' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AT: Phase 5 handshake poll skipped when MMIO master chan was FIX AS Pass-0 timeout'd
+FIX_AT_FIRES=$(grep -cE 'FIX AT|Pass-0 timeout.*skipping.*handshake|master chan.*FIX AS.*Pass-0 timeout' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AY: deferred non-MMIO ETH ERISC reset via restored MMIO relay
+# FIX AV: skip remaining ETH cores on same device when first assert_risc_reset times out
+FIX_AY_FIRES=$(grep -cE 'FIX AY' "$CLEAN" 2>/dev/null || echo 0)
+FIX_AY_SUCCEEDED=$(grep -cE 'FIX AY.*all.*reset to base firmware|FIX AY.*succeeded' "$CLEAN" 2>/dev/null || echo 0)
+FIX_AY_FAILED=$(grep -cE 'FIX AY.*failed|FIX AY.*non-std exception|FIX AY/AV.*failed' "$CLEAN" 2>/dev/null || echo 0)
+FIX_AV_FIRES=$(grep -cE 'FIX AV #42429|FIX AY/AV.*Skipping all remaining' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AL: STARTED early-exit — Phase 5 master chan stuck at EDMStatus::STARTED after kStartedTimeoutMs
+FIX_AL_FIRES=$(grep -cE 'FIX AL|STARTED early-exit after.*ms.*master chan' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AM: Phase 5b skip when master chan still at STARTED after FIX AL break
+FIX_AM_FIRES=$(grep -cE 'FIX AM|skipping Phase 5b.*FIX AM|channels_not_ready_for_traffic.*FIX AM|still at STARTED.*skipping Phase 5b' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AW: ~Cluster destructor runs driver_->close_device() in detached thread to avoid wait_for_non_mmio_flush hang
+FIX_AW_FIRES=$(grep -cE 'FIX AW|relay-broken non-MMIO.*running driver.*close_device.*background thread|close_device.*did not complete.*5s.*FIX AW' "$CLEAN" 2>/dev/null || echo 0)
+# FIX BA: STARTED-state non-MMIO devices added to relay_broken_non_mmio (FIX AM fired, relay_broken=false)
+FIX_BA_FIRES=$(grep -cE 'FIX BA|channels_not_ready_for_traffic.*relay not marked broken.*Adding to relay_broken_non_mmio|teardown: FIX BA' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AE: catch wait_for_non_mmio_flush() timeout in write_core/write_reg/noc_multicast_write + mark_relay_broken() for ~Cluster()
+# Pattern: "FIX AE: wait_for_non_mmio_flush(chip N) threw: ... Marking relay broken."
+FIX_AE_FLUSH_TIMEOUT=$(grep -cE 'FIX AE.*wait_for_non_mmio_flush.*threw|FIX AE.*Marking relay broken' "$CLEAN" 2>/dev/null || echo 0)
+# FIX AE also marks all remote chips relay-broken in ~Cluster() before close_device() — no specific log (silent path).
+# FIX NS: eliminate redundant topology discovery in initialize_base_objects (no runtime log — structural fix)
+# Regression evidence: 14+ min SIGALRM before any test, "unit_tests_ttnn" hangs without FIX AQ warning
+# FIX NT: preserve EthCoord for FIX-AQ-skipped remote chips in chip_locations
+# Log: "FIX AQ: Failed to init remote device ... Skipping" (FIX AQ fires; NT adds EthCoord silently)
+# Regression evidence: TT_FATAL "Physical chip id not found for eth coord" @ tt_cluster.cpp:575
+FIX_NT_CRASH=$(grep -cE 'Physical chip id not found for eth coord|TT_FATAL.*chip id not found.*eth' "$CLEAN" 2>/dev/null || echo 0)
+# FIX NU: capture MMIO EthCoord (via PCIe NODE_INFO) before FIX W heartbeat guard
+# Log: "FIX NU: Captured EthCoord for MMIO device ASIC ID" (debug-level only, may not appear in CI)
+# Regression evidence: same TT_FATAL as FIX NT but MMIO chip missing; FIX W skipped ALL ETH channels
+FIX_NU_COORD=$(grep -cE 'FIX NU: Captured EthCoord|Captured EthCoord.*MMIO.*before relay' "$CLEAN" 2>/dev/null || echo 0)
+# FIX NX+NY: write_core() relay guard for non-MMIO chips — FIX NX catches first timeout exception,
+# FIX NY caches the failure in relay_broken_chips_ so subsequent calls for same chip skip UMD.
+# FIX NX log: "FIX NX: write_core(chip N) threw: ... Marking relay broken (FIX NX+NY)."
+# FIX NY log: "FIX NY: write_core(chip N) skipped — relay already known broken." (debug-level)
+# Regression evidence (FIX NX missing): write_core exception propagates to MetalContext::initialize.
+# Regression evidence (FIX NY missing): N_channels × 5s serial stall per dead chip — GHA timeout.
+#   CI ref: run 25086219070 (job 73503180670): 6 channels × 5s = 30s → GHA 5-min action timeout.
+FIX_NX_THROWS=$(grep -cE 'FIX NX: write_core.*threw|Marking relay broken \(FIX NX\+NY\)' "$CLEAN" 2>/dev/null || echo 0)
+FIX_NY_SKIPS=$(grep -cE 'FIX NY: write_core.*skipped.*relay already known broken' "$CLEAN" 2>/dev/null || echo 0)
 
 if [[ "${HAS_DISPATCH_CASCADE:-0}" -gt 0 ]]; then
     DIAGNOSIS="500ms dispatch cascade (FIX PA/PB/PC pattern): ${HAS_DISPATCH_CASCADE} Timeout(500ms)
 events on ETH dispatch cores. Root cause: fw_launch_addr not cleared after fabric teardown
 force-reset. FIX PC (fabric_firmware_initializer.cpp Phase 2.5) should prevent this.
-If FIX PC is committed, the cascade may persist for channels where write_core_immediate
+If FIX PC is committed, cascade may persist for channels where write_core_immediate
 failed silently (catch(...) swallows it). Check DISPATCH CASCADE section above."
 elif [[ "${HAS_RELAY_BROKEN:-0}" -gt 0 ]]; then
     DIAGNOSIS="UMD relay path breakdown (fabric_relay_path_broken_ set). After Phase 3 loaded
@@ -827,6 +893,9 @@ fi
 if [ "${FIX_AB:-0}" -gt 0 ]; then
     echo "  => FIX AB triggered: hard-reset of MMIO ETH channels at process teardown"
 fi
+if [ "${FIX_AB_EXT:-0}" -gt 0 ]; then
+    echo "  => [FIX AB extension] post_teardown: quiesce timed out (fabric_teardown_timed_out_ set); Step 5 FIX AC fired to hard-reset MMIO ETH (${FIX_AB_EXT} event(s)). Relay was intact (no relay_broken_non_mmio). This is the 'timeout-only' path — channels didn't reach TERMINATED in time but relay survived."
+fi
 if [ "${FIX_AD:-0}" -gt 0 ]; then
     echo "  => FIX AD triggered: hard BRISC reset on stuck dispatch cores (${FIX_AD} event(s))"
 fi
@@ -841,6 +910,95 @@ if [ "${FIX_V:-0}" -gt 0 ]; then
 fi
 if [ "${RELAY_RESTORED:-0}" -gt 0 ]; then
     echo "  => [RELAY RESTORED] relay-broken flag cleared by configure_fabric — UMD relay path restored (${RELAY_RESTORED} event(s))"
+fi
+if [ "${FIX_1_MMIO:-0}" -gt 0 ]; then
+    echo "  => [FIX-1] MMIO device Phase 5 timeout set fabric_relay_path_broken_ (${FIX_1_MMIO} event(s)) — FIX AC teardown path should have fired"
+fi
+if [ "${FIX_AS_PASS0:-0}" -gt 0 ]; then
+    echo "  => [FIX AS] Pass-0 canary poll fired (${FIX_AS_PASS0} event(s)) — force-reset channels polling for UMD canary before write_launch_msg"
+fi
+if [ "${FIX_AS_TIMEOUT:-0}" -gt 0 ]; then
+    echo "  => [FIX AS TIMEOUT] Pass-0 canary poll timed out on ${FIX_AS_TIMEOUT} channel(s) — channels marked newly-dead; degraded mesh"
+fi
+if [ "${FIX_AC_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AC] teardown ETH reset path fired (${FIX_AC_FIRES} event(s)) — MMIO ETH cores PCIe-reset at process teardown"
+fi
+if [ "${FIX_AU_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AU] relay-broken non-MMIO channels bypassed poll loop (${FIX_AU_FIRES} event(s)) — pre-populated relay_dead_devices skipped heartbeat"
+fi
+if [ "${FIX_AX_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AX] relay-confirmed-dead non-MMIO ETH: assert_risc_reset_at_core skipped (${FIX_AX_FIRES} event(s)) — ERISCs left in FABRIC fw; FIX AY should clean up next"
+fi
+if [ "${FIX_AJ_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AJ] relay path confirmed dead during force-reset pass (${FIX_AJ_FIRES} event(s)) — device added to relay_dead_devices set"
+fi
+if [ "${FIX_AK_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AK] transitive relay guard: l1_barrier skipped for ALL non-MMIO devices (${FIX_AK_FIRES} event(s)) — relay-dead device(s) present"
+fi
+if [ "${FIX_AQ_FIRES:-0}" -gt 0 ]; then
+    if [ "${FIX_AQ_TIMEOUT:-0}" -eq 0 ]; then
+        echo "  => [FIX AQ] edm_status_address sentinel poll complete (${FIX_AQ_FIRES} event(s)) — UMD relay wrote 0x49706550 before next session started"
+    else
+        echo "  => [FIX AQ] edm_status_address sentinel poll TIMED OUT (${FIX_AQ_TIMEOUT} channel(s)) — 0x49705180 ROM postcode persisted; next session may still see corrupt L1"
+    fi
+fi
+if [ "${FIX_AY_FIRES:-0}" -gt 0 ]; then
+    if [ "${FIX_AY_FAILED:-0}" -eq 0 ]; then
+        echo "  => [FIX AY] deferred non-MMIO ERISC reset succeeded (${FIX_AY_FIRES} event(s), ${FIX_AY_SUCCEEDED} ERISCs reset) — next session should find base fw"
+    else
+        if [ "${FIX_AV_FIRES:-0}" -gt 0 ]; then
+            echo "  => [FIX AY/AV] deferred non-MMIO ERISC reset: relay dead on first core, remaining cores skipped (FIX AV fired ${FIX_AV_FIRES}×) — ${FIX_AY_SUCCEEDED} ok / ${FIX_AY_FAILED} failed/skipped"
+        else
+            echo "  => [FIX AY] deferred non-MMIO ERISC reset PARTIAL (${FIX_AY_FIRES} event(s), ${FIX_AY_SUCCEEDED} ok / ${FIX_AY_FAILED} failed) — some ERISCs may retain FABRIC fw"
+        fi
+    fi
+fi
+# FIX AV: sysmem_manager_->reset() skipped for relay-broken non-MMIO devices
+FIX_AV_SKIP=$(grep -cE 'running in degraded mode|configure_fabric.*degraded' "$CLEAN" 2>/dev/null || echo 0)
+if [ "${FIX_AV_SKIP:-0}" -gt 0 ]; then
+    echo "  => [FIX AV / DEGRADED] configure_fabric degraded mode fired (${FIX_AV_SKIP} event(s)) — pre-dead channels skipped; relay-broken sysmem reset guard may have applied"
+fi
+if [ "${FIX_AT_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AT] Phase 5 handshake poll skipped (${FIX_AT_FIRES} event(s)) — master chan was FIX AS Pass-0 timeout'd (WH BRISC boot >500ms, status=0x0 after deassert). No firmware was loaded so Phase 5 poll would waste 10s; FIX AT early-exits + sets fabric_relay_path_broken_=true to skip Phase 5b. Saves 10s per affected MMIO device."
+fi
+if [ "${FIX_AL_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AL] STARTED early-exit fired (${FIX_AL_FIRES} event(s)) — master chan stuck at EDMStatus::STARTED for >3s (out-of-mesh peer unreachable, ETH handshake never completes). Phase 5 poll exits early; FIX AM should fire next to skip Phase 5b."
+fi
+if [ "${FIX_AM_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AM] Phase 5b skipped after FIX AL STARTED early-exit (${FIX_AM_FIRES} event(s)) — master chan still at STARTED after poll exits; subordinates stuck at REMOTE_HANDSHAKE_COMPLETE; Phase 5b is pointless. Sets fabric_channels_not_ready_for_traffic_=true. FIX BA should fire at teardown to clean up."
+fi
+if [ "${FIX_AW_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX AW] ~Cluster destructor: driver_->close_device() running in background thread with 5s timeout (${FIX_AW_FIRES} event(s)) — relay-broken non-MMIO chips registered by FIX BA/teardown; wait_for_non_mmio_flush would hang indefinitely on stale UMD relay CMD queue entries. NOTE: FIX AW was superseded by FIX AE (commit 561f7abd505) which marks chips broken before close_device() — no thread detach needed."
+fi
+if [ "${FIX_AE_FLUSH_TIMEOUT:-0}" -gt 0 ]; then
+    echo "  => [FIX AE] wait_for_non_mmio_flush() timed out mid-session in write_core/write_reg/noc_multicast_write (${FIX_AE_FLUSH_TIMEOUT} event(s)) — relay died while a write was in progress. FIX AE caught the exception and called mark_relay_broken() so all subsequent flushes for that chip return instantly (0ms instead of 5s per call). Also: ~Cluster() marks all remote chips broken before close_device() to prevent UMD destructor/constructor race (supersedes FIX AW background-thread approach)."
+fi
+if [ "${FIX_NT_CRASH:-0}" -gt 0 ]; then
+    echo "  => [FIX NT REGRESSION] 'Physical chip id not found for eth coord' TT_FATAL detected (${FIX_NT_CRASH} occurrence(s))."
+    echo "     Root cause: FIX AQ skipped a remote chip during topology discovery but its EthCoord was NOT"
+    echo "     preserved in chip_locations (FIX NT missing/reverted). Code that called get_physical_chip_id_"
+    echo "     from_eth_coord() for the skipped chip's coord found no entry → TT_FATAL → SIGABRT."
+    echo "     Fix: UMD topology_discovery.cpp FIX NT — after FIX AQ 'continue', emplace EthCoord in eth_coords."
+    echo "     CI refs: run 25077304186 (FIX NT), run 25079761804 (FIX NU — same crash, different root cause)."
+fi
+if [ "${FIX_NU_COORD:-0}" -gt 0 ]; then
+    echo "  => [FIX NU] MMIO EthCoord captured before relay-safety guards (${FIX_NU_COORD} event(s)) — FIX W heartbeat guard"
+    echo "     fired for some MMIO ETH channels but get_local_eth_coord() PCIe read ran first → MMIO chip in chip_locations."
+fi
+if [ "${FIX_BA_FIRES:-0}" -gt 0 ]; then
+    echo "  => [FIX BA] teardown: STARTED-state non-MMIO device(s) added to relay_broken_non_mmio (${FIX_BA_FIRES} event(s)) — FIX AM set channels_not_ready_for_traffic=true but NOT fabric_relay_path_broken_. Without FIX BA: FIX AC + FIX AY skip these devices; STARTED ERISCs remain; next session stalls 5s/device in topology discovery. FIX BA forces FIX AC + FIX AY to clean them up."
+fi
+if [ "${FIX_NX_THROWS:-0}" -gt 0 ]; then
+    echo "  => [FIX NX] write_core() relay timeout caught for non-MMIO chip(s) (${FIX_NX_THROWS} throw(s)) — write_to_device() timed out (5s) on dead relay; FIX NX caught the exception so it did not propagate to MetalContext::initialize(). FIX NY should have cached the broken chip to skip subsequent channels immediately."
+fi
+if [ "${FIX_NY_SKIPS:-0}" -gt 0 ]; then
+    echo "  => [FIX NY] write_core() relay-broken cache hit (${FIX_NY_SKIPS} skip(s)) — relay_broken_chips_ set by FIX NX after first timeout; all subsequent write_core() calls for that chip returned immediately (0ms). Note: FIX NY log is debug-level and may not appear in CI logs."
+elif [ "${FIX_NX_THROWS:-0}" -gt 0 ]; then
+    echo "  => [FIX NY] NOTE: FIX NX fired (${FIX_NX_THROWS} throw(s)) but FIX NY skip log not found in this log."
+    echo "     FIX NY log is debug-level (tt::LogDevice) — typically suppressed in CI."
+    echo "     If testee took >35s for MetalContext::initialize, FIX NY may be missing/reverted."
+    echo "     CI ref: run 25086219070 (job 73503180670): 6 FIX NX throws at 5s intervals = 30s stall."
+    echo "     FIX NY fix: relay_broken_chips_ unordered_set in Cluster; check before write_to_device()."
 fi
 echo ""
 echo "========================================================================"
