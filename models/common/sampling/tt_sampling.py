@@ -279,6 +279,7 @@ class TTSampling(LightweightModule):
 
         # pad to power of 2 if needed
         if self.pad_to_power_of_2 and not is_power_of_2(indices_tensor_torch.shape[-1]):
+            logger.info(f"Padding indices tensor to power of 2: before padding: {indices_tensor_torch.shape[-1]}")
             padded_value = upper_power_of_2(indices_tensor_torch.shape[-1])
             indices_tensor_torch = torch.nn.functional.pad(
                 indices_tensor_torch,
@@ -286,6 +287,7 @@ class TTSampling(LightweightModule):
                 mode="constant",
                 value=-1,  # invalid index to ensure that the padding values are not used
             )
+            logger.info(f"Padded indices tensor to power of 2: after padding: {indices_tensor_torch.shape[-1]}")
 
         indices_dtype = self._select_topk_indices_dtype(padded_per_device, self.multi_step_reduction)
         self.tt_indices_tensor = ttnn.from_torch(
