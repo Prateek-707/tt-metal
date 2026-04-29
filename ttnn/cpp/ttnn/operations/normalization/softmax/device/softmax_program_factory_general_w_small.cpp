@@ -238,19 +238,11 @@ tt::tt_metal::ProgramDescriptor SoftmaxDeviceOperation::SoftmaxProgramFactoryGen
             mask_w = tile_width;
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_tensor.buffer()->address(),
-                num_tiles_per_core,
-                tile_offset,
-                Wt,
-                std::bit_cast<uint32_t>(scaler),
-                mask_w});
+            {input_tensor.buffer(), num_tiles_per_core, tile_offset, Wt, std::bit_cast<uint32_t>(scaler), mask_w});
 
-        writer_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{output_tensor.buffer()->address(), num_tiles_per_core, tile_offset, Wt});
+        writer_desc.emplace_runtime_args(core, {output_tensor.buffer(), num_tiles_per_core, tile_offset, Wt});
 
         tile_offset += num_tiles_per_core * Wt;
     }

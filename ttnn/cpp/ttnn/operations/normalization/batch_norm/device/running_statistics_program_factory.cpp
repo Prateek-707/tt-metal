@@ -82,19 +82,19 @@ void populate_runtime_arguments(
         const auto scalar = momentum;
         const auto packed_scalar_momentum =
             any_float32 ? std::bit_cast<uint32_t>(scalar) : pack_two_bfloat16_into_uint32({scalar, scalar});
-        tt::tt_metal::KernelDescriptor::CoreRuntimeArgs reader_runtime_args = {
-            packed_scalar_momentum,
-            batch_mean_tensor.buffer()->address(),
-            start_tile_id,
-            num_tiles_per_core,
-            cHtWt,
-            aHt * aWt * aC * static_cast<uint32_t>(aN > 1),
-            aHt * aWt * static_cast<uint32_t>(aC > 1),
-            cN,
-            cC,
-            cHt,
-            cWt};
-        reader_desc.runtime_args.emplace_back(core, std::move(reader_runtime_args));
+        reader_desc.emplace_runtime_args(
+            core,
+            {packed_scalar_momentum,
+             batch_mean_tensor.buffer(),
+             start_tile_id,
+             num_tiles_per_core,
+             cHtWt,
+             aHt * aWt * aC * static_cast<uint32_t>(aN > 1),
+             aHt * aWt * static_cast<uint32_t>(aC > 1),
+             cN,
+             cC,
+             cHt,
+             cWt});
 
         const auto running_mean_addr = running_mean_has_value ? running_mean_tensor->buffer()->address() : 0;
         const auto running_var_addr = running_var_has_value ? running_var_tensor->buffer()->address() : 0;
