@@ -23,7 +23,7 @@ import torch
 import ttnn
 
 from models.experimental.pi0.common.configs import SuffixConfig
-from .ttnn_common import create_sinusoidal_pos_embedding_ttnn, precompute_sinusoidal_scaling_factor, tensor_1d_to_2d_ttnn
+from .ttnn_common import create_sinusoidal_pos_embedding_ttnn, tensor_1d_to_2d_ttnn
 
 
 class SuffixEmbeddingTTNN:
@@ -86,56 +86,6 @@ class SuffixEmbeddingTTNN:
         self._att_mask_suffix_len = suffix_len
 
         self.indices = ttnn.arange(0, 512, 1, device=device, dtype=ttnn.float32)
-        self.indices = ttnn.to_layout(self.indices, ttnn.TILE_LAYOUT)  # Pre-convert for trace compatibility
-
-        # Pre-compute sinusoidal scaling factor (constant across timesteps, saves ~8 ops per call)
-        self._sin_scaling_factor = precompute_sinusoidal_scaling_factor(
-            config.expert_width, min_period=4e-3, max_period=4.0, device=device, indices=self.indices
-        )
-
-        # Pre-compute constant suffix attention mask for Pi0.5 (batch=1, suffix_len=action_horizon).
-        # The slice result is the same every denoising step, so cache it once.
-        self._cached_suffix_att_masks_pi05 = None
-        if config.pi05:
-            self._cached_suffix_att_masks_pi05 = ttnn.slice(
-                self._att_mask_pattern,
-                [0, 0],
-                [1, config.action_horizon],
-            )
-
-    def compute_adarms_cond_from_time(self, time_emb: ttnn.Tensor) -> ttnn.Tensor:
-        """
-        Compute Pi0.5 adaRMS conditioning from a time embedding only (no action_emb dependency).
-        Used to pre-compute per-step adarms_cond at model init, since it is constant per step index.
-        """
-        time_2d = ttnn.reshape(time_emb, (time_emb.shape[0], 1, -1)) if len(time_emb.shape) == 2 else time_emb
-        adarms_cond = ttnn.linear(
-            time_2d,
-            self.weights["time_mlp_in.weight"],
-            bias=self.weights["time_mlp_in.bias"],
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
-        adarms_cond = ttnn.silu(adarms_cond)
-        adarms_cond = ttnn.linear(
-            adarms_cond,
-            self.weights["time_mlp_out.weight"],
-            bias=self.weights["time_mlp_out.bias"],
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
-        adarms_cond = ttnn.silu(adarms_cond)
-        return adarms_cond
-
-    def embed_suffix_pi05_cached(
-        self,
-        noisy_actions: ttnn.Tensor,
-        adarms_cond: ttnn.Tensor,
-    ) -> Tuple[ttnn.Tensor, None, ttnn.Tensor, ttnn.Tensor]:
-        """
-        Pi0.5 fast path: use pre-computed adarms_cond and cached attention mask.
-        Only embed_actions runs per step; time embedding + MLP + mask slice are skipped.
-        """
-        action_emb = self.embed_actions(noisy_actions)
-        return action_emb, None, self._cached_suffix_att_masks_pi05, adarms_cond
 
     def embed_actions(self, noisy_actions: ttnn.Tensor) -> ttnn.Tensor:
         """
@@ -195,7 +145,6 @@ class SuffixEmbeddingTTNN:
             max_period=4.0,
             device=self.device,
             indices=self.indices,
-            precomputed_scaling_factor=self._sin_scaling_factor,
         )
 
     def fuse_action_time(
@@ -214,23 +163,7 @@ class SuffixEmbeddingTTNN:
             Tuple of (fused_emb, adarms_cond)
         """
         if self.config.pi05:
-            # Pi0.5: compute adaRMS conditioning via time MLP
-            time_2d = ttnn.reshape(time_emb, (time_emb.shape[0], 1, -1)) if len(time_emb.shape) == 2 else time_emb
-            adarms_cond = ttnn.linear(
-                time_2d,
-                self.weights["time_mlp_in.weight"],
-                bias=self.weights["time_mlp_in.bias"],
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-            )
-            adarms_cond = ttnn.silu(adarms_cond)
-            adarms_cond = ttnn.linear(
-                adarms_cond,
-                self.weights["time_mlp_out.weight"],
-                bias=self.weights["time_mlp_out.bias"],
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-            )
-            adarms_cond = ttnn.silu(adarms_cond)
-            return action_emb, adarms_cond
+            return action_emb, time_emb
 
         # Get shapes
         batch_size = action_emb.shape[0]
@@ -257,7 +190,9 @@ class SuffixEmbeddingTTNN:
             bias=self.weights["action_time_mlp_out.bias"],
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
-        # ReadDeviceProfiler removed for performance
+        ttnn.ReadDeviceProfiler(
+            self.device
+        )  # Clear device profiler buffer, this helps resolve a issue when building profiler perf sheets
 
         return x, None
 
@@ -337,7 +272,9 @@ class SuffixEmbeddingTTNN:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
-        # ReadDeviceProfiler removed for performance
+        ttnn.ReadDeviceProfiler(
+            self.device
+        )  # Clear device profiler buffer, this helps resolve a issue when building profiler perf sheets
 
         return suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond
 
