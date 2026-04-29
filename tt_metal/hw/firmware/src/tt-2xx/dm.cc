@@ -289,6 +289,13 @@ extern "C" uint32_t _start1() {
                 // cfg_regs[RISCV_IC_INVALIDATE_InvalidateAll_ADDR32] =
                 //     RISCV_IC_BRISC_MASK | RISCV_IC_TRISC_ALL_MASK | RISCV_IC_NCRISC_MASK;
 
+                // DM + TRISC handshake (dmk.cc + trisck.cc). Reset once before subordinates run.
+                // run_triscs() returns immediately while TRISC firmware runs; clearing shared_globals_ready after
+                // run_triscs races trisck publishing GO on slots 8..11 and causes infinite wait there.
+                for (uint32_t i = 0; i < MaxNumKernels; i++) {
+                    mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
+                }
+
                 run_triscs(enables);
 
                 // noc_index = launch_msg_address->kernel_config.brisc_noc_id;
@@ -315,9 +322,6 @@ extern "C" uint32_t _start1() {
                 uint32_t tt_l1_ptr* dfb_l1_base =
                     (uint32_t tt_l1_ptr*)(MEM_L1_UNCACHED_BASE + kernel_config_base +
                                           launch_msg_address->kernel_config.local_cb_offset);
-                for (uint32_t i = 0; i < MaxDMProcessorsPerCoreType; i++) {
-                    mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
-                }
                 start_subordinate_kernel_run_early(enables);
 
                 // Run the kernel
