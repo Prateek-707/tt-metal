@@ -64,6 +64,18 @@ jobs:
               > /etc/apt/sources.list.d/llvm-20.list
             apt update
             DEBIAN_FRONTEND=noninteractive apt install -y -q clang-20 libclang-rt-20-dev
+
+            # clang-20 uses per-target resource dirs (lib/<triple>/), but
+            # libclang-rt-20-dev from the LLVM APT repo installs to the legacy
+            # path (lib/linux/).  Create a symlink so the linker finds the
+            # sanitizer runtimes during cmake compiler checks and builds.
+            CLANG_RESOURCE=$(clang-20 --print-resource-dir)
+            CLANG_RT_SEARCH=$(clang-20 -print-runtime-dir)  # e.g. .../lib/x86_64-pc-linux-gnu
+            CLANG_RT_LEGACY="${CLANG_RESOURCE}/lib/linux"
+            if [ -d "$CLANG_RT_LEGACY" ] && [ ! -d "$CLANG_RT_SEARCH" ]; then
+              ln -sfn "$CLANG_RT_LEGACY" "$CLANG_RT_SEARCH"
+              echo "Symlinked $CLANG_RT_SEARCH -> $CLANG_RT_LEGACY"
+            fi
           fi
 
           apt install -y ./pkgs/tt-metalium_*.deb ./pkgs/tt-metalium-jit_*.deb ./pkgs/tt-metalium-dev_*.deb
