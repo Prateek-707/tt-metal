@@ -1,126 +1,80 @@
-# Pi0.5 Model for Tenstorrent
+# π0.5 Model for Tenstorrent
 
-Pi0.5 is a vision-language-action model for robotics from Physical Intelligence,
-extending Pi0 with Adaptive RMSNorm (adaRMS) conditioning in the action expert.
-This implementation runs on Tenstorrent Blackhole (p150a) using TTNN.
+π0.5 (Physical Intelligence 0.5) is a vision-language-action (VLA) model for
+robotics that combines a vision encoder, language model, and action expert for
+end-to-end robot control. This is a port of π0.5 to Tenstorrent hardware via
+TTNN, derived from `lerobot/pi05_base`.
 
-## Architecture
+## PCC Results
 
+PCC (Pearson Correlation Coefficient) of the TTNN implementation against the
+PyTorch reference, measured on a single Tenstorrent Blackhole p150a
+(source-built tt-metal v0.65.1rc17).
+
+| Metric              | Value                 |
+|---------------------|-----------------------|
+| PCC (vs. reference) | **0.9921**            |
+| Latency             | 132.7 ms / action batch |
+| Throughput          | 376.7 actions/sec     |
+| Denoising steps     | 10 (flow matching)    |
+| Action horizon      | 50                    |
+| Hardware            | Blackhole p150a (single chip) |
+| Checkpoint          | `lerobot/pi05_base`   |
+
+Optimization trajectory (PyTorch-reference PCC throughout):
+
+| PCC    | Latency  | Throughput | Notes |
+|--------|----------|------------|-------|
+| 0.9977 | 183.4 ms | 272.7 a/s  | baseline, TTNN 0.67.4 wheel |
+| 0.9967 | 169.2 ms | 295.5 a/s  | bfloat8_b SigLIP + pre-baked adaRMS |
+| 0.9933 | 166.3 ms | 300.6 a/s  | source-built tt-metal v0.65.1rc17 |
+| 0.9933 | 151.4 ms | 330.3 a/s  | pre-allocated KV cache (no first-call concat) |
+| 0.9921 | 145.6 ms | 343.4 a/s  | KV cache in L1 (SDPA 75µs → 53µs) |
+| 0.9921 | 144.6 ms | 345.5 a/s  | fused `rotary_embedding_to_cache` op |
+| 0.9921 | 144.1 ms | 347.0 a/s  | precomputed per-step adarms_cond + cached suffix mask |
+| **0.9921** | **132.7 ms** | **376.7 a/s** | precomputed per-(step,layer) adaRMS modulations in DRAM |
+
+Reproduce:
+
+```bash
+# PCC (accuracy)
+python models/experimental/pi0_5/tests/pcc/test_pcc_pi05_model.py
+
+# Performance (latency / throughput)
+python models/experimental/pi0_5/tests/perf/test_perf_pi05.py
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                             Pi0.5 Model                                 │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│  ┌─────────────────────────────────────┐   ┌──────────────────────────┐│
-│  │         PREFIX EMBEDDING            │   │    SUFFIX EMBEDDING      ││
-│  │                                     │   │                          ││
-│  │  ┌───────────┐   ┌───────────────┐  │   │  ┌────────┐  ┌────────┐ ││
-│  │  │  Images   │   │ Language      │  │   │  │ State  │  │ Noisy  │ ││
-│  │  │  (224x224)│   │ Tokens        │  │   │  │ (32)   │  │Actions │ ││
-│  │  └─────┬─────┘   └───────┬───────┘  │   │  └───┬────┘  └───┬────┘ ││
-│  │        │                 │          │   │      │           │      ││
-│  │        ▼                 │          │   │      └─────┬─────┘      ││
-│  │  ┌───────────┐           │          │   │            │            ││
-│  │  │  SigLIP   │           │          │   │   ┌────────▼─────────┐  ││
-│  │  │  Vision   │           │          │   │   │ Action+Time MLP  │  ││
-│  │  │  Tower    │           │          │   │   │ (fuse_action_    │  ││
-│  │  │(27 blocks)│           │          │   │   │  time)           │  ││
-│  │  └─────┬─────┘           │          │   │   └────────┬─────────┘  ││
-│  │        │                 │          │   │            │            ││
-│  │        ▼                 │          │   └────────────┼────────────┘│
-│  │  ┌───────────┐           │          │                │             │
-│  │  │Projector  │           │          │                │             │
-│  │  │(1152→2048)│           │          │                │             │
-│  │  └─────┬─────┘           │          │                │             │
-│  │        │                 │          │                │             │
-│  │        ▼                 ▼          │                │             │
-│  │  ┌───────────────────────────────┐  │                │             │
-│  │  │  Image Embeds + Lang Embeds   │  │                │             │
-│  │  │  (Gemma 2B embedding)         │  │                │             │
-│  │  └───────────────┬───────────────┘  │                │             │
-│  │                  │                  │                │             │
-│  └──────────────────┼──────────────────┘                │             │
-│                     │                                   │             │
-│                     ▼                                   ▼             │
-│  ┌──────────────────────────────────────────────────────────────────┐ │
-│  │               DUAL-EXPERT TRANSFORMER (18 layers)                │ │
-│  │  ┌────────────────────────┐    ┌────────────────────────┐        │ │
-│  │  │     Gemma 2B VLM       │    │   Gemma 300M Expert    │        │ │
-│  │  │   (processes prefix)   │◄──►│  (processes suffix)    │        │ │
-│  │  │                        │    │                        │        │ │
-│  │  │  Q_vlm ──┐             │    │  Q_exp ──┐             │        │ │
-│  │  │  K_vlm ──┼─► SHARED ◄──┼────┼─ K_exp   │             │        │ │
-│  │  │  V_vlm ──┘   ATTN      │    │  V_exp ──┘             │        │ │
-│  │  │                        │    │                        │        │ │
-│  │  │  MLP_vlm               │    │  MLP_exp               │        │ │
-│  │  └────────────────────────┘    └────────────────────────┘        │ │
-│  └──────────────────────────────────────────────────────────────────┘ │
-│                                   │                                   │
-│                                   ▼                                   │
-│                    ┌──────────────────────────────┐                   │
-│                    │     FLOW MATCHING DENOISER   │                   │
-│                    │     (10 denoising steps)     │                   │
-│                    │                              │                   │
-│                    │  for t in [1.0 → 0.0]:       │                   │
-│                    │    noise_pred = expert_out   │                   │
-│                    │    actions = euler_step()    │                   │
-│                    └──────────────┬───────────────┘                   │
-│                                   │                                   │
-│                                   ▼                                   │
-│                         ┌───────────────────┐                         │
-│                         │   Action Output   │                         │
-│                         │ [batch=1, 50, 32] │                         │
-│                         └───────────────────┘                         │
-└─────────────────────────────────────────────────────────────────────────┘
-```
-
-**Key architectural details (Pi0.5 vs Pi0):**
-- **Shared Attention**: VLM and Expert share K,V tensors (concatenated), but have separate Q and MLPs
-- **Flow Matching**: Iterative denoising from pure noise to actions over 10 steps
-- **Dual Experts**: VLM (2B) processes images+language, Expert (300M) processes actions
-- **adaRMS**: Expert transformer blocks use Adaptive RMSNorm conditioned on timestep embedding: `dense(cond) → (scale, shift, gate)`
-- **Gated Residuals**: `x + y * gate` instead of plain residual in expert blocks
-- **Separate Time MLP**: Timestep embedding processed by a dedicated MLP (replaces fused action-time MLP from Pi0)
-- **No State Projection Token**: State is not projected as a separate token
-
-## Performance (Tenstorrent Blackhole p150a)
-
-| Config | Latency | Throughput | PCC vs CPU |
-|--------|---------|------------|------------|
-| 10-step (2CQ + Trace) | 184.4 ms | 271 actions/sec | 0.9978 |
-| 5-step  (2CQ + Trace) | 137.1 ms | 365 actions/sec | 0.9934 |
 
 ## Directory Structure
 
 ```
 pi0_5/
 ├── common/                     # Shared configs and utilities
-│   ├── configs.py              # Model configurations
-│   ├── weight_loader.py        # Checkpoint loading
+│   ├── configs.py              # Model configurations (GemmaConfig.use_adarms, etc.)
+│   ├── weight_loader.py        # Checkpoint loading (pi05_base)
 │   └── utils.py                # Common utilities
 ├── reference/                  # PyTorch reference implementation
-│   ├── torch_pi0_model.py      # Main Pi0.5 model
+│   ├── torch_pi0_model.py      # Main π0.5 model
 │   ├── torch_paligemma.py      # PaliGemma backbone
 │   ├── torch_siglip.py         # SigLIP vision tower
-│   ├── torch_gemma.py          # Gemma attention/MLP
+│   ├── torch_gemma.py          # Gemma attention/MLP (with adaRMS)
 │   ├── torch_prefix.py         # Prefix embedding
 │   ├── torch_suffix.py         # Suffix embedding
-│   └── torch_denoise.py        # Denoising logic
+│   └── torch_denoise.py        # Flow-matching denoising logic
 ├── tt/                         # TTNN implementation
-│   ├── ttnn_pi0_model.py       # Main Pi0.5 model (TTNN)
+│   ├── ttnn_pi0_model.py       # Main π0.5 model (TTNN)
 │   ├── ttnn_paligemma.py       # PaliGemma backbone (TTNN)
 │   ├── ttnn_siglip.py          # SigLIP vision tower (TTNN)
-│   ├── ttnn_gemma.py           # Gemma attention/MLP (TTNN)
+│   ├── ttnn_gemma.py           # Gemma attention/MLP + adaRMS (TTNN)
 │   ├── ttnn_prefix.py          # Prefix embedding (TTNN)
 │   ├── ttnn_suffix.py          # Suffix embedding (TTNN)
 │   └── ttnn_common.py          # Common TTNN utilities
 ├── tests/
-│   ├── pcc/                    # PCC (accuracy) tests
-│   ├── perf/                   # Performance benchmarks and e2e (2CQ + Trace)
-│   ├── demo/                   # Demo scripts with ALOHA/LIBERO datasets
+│   ├── pcc/                    # PCC (accuracy) tests, incl. test_pcc_pi05_model.py
+│   ├── perf/                   # Performance benchmarks, incl. test_perf_pi05.py
+│   ├── demo/                   # Demo scripts with ALOHA (MuJoCo) / LIBERO datasets
 │   └── download_pretrained_weights.py
-└── weights/                    # Pretrained checkpoints
-    └── pi0_base/               # Base model checkpoint
+└── weights/                    # Pretrained checkpoints (git-ignored)
+    └── pi05_base/              # π0.5 base checkpoint (symlink or download)
 ```
 
 ## Quick Start
@@ -128,114 +82,61 @@ pi0_5/
 ### 1. Environment Setup
 
 ```bash
-# Set required environment variables
+# Set required environment variables for tt-metal
 export TT_METAL_HOME=/path/to/tt-metal
 export PYTHONPATH=$TT_METAL_HOME
-export ARCH_NAME=wormhole_b0
-export WH_ARCH_YAML=wormhole_b0_80_arch_eth_dispatch.yaml
+export ARCH_NAME=blackhole          # or wormhole_b0
+export WH_ARCH_YAML=wormhole_b0_80_arch_eth_dispatch.yaml  # wormhole only
 
 # Activate virtual environment
 source $TT_METAL_HOME/python_env/bin/activate
+
+# (Optional) Select device
+export PI0_DEVICE_ID=2
 ```
 
 ### 2. Download Pretrained Weights
 
-The model requires pretrained weights to run. Download them using the provided script:
+π0.5 weights live on HuggingFace as `lerobot/pi05_base`.
 
 ```bash
-# Automatic download (requires gdown)
-python $TT_METAL_HOME/models/experimental/pi0_5/tests/download_pretrained_weights.py
+# Install huggingface CLI
+pip install -U huggingface_hub
 
-# Or with custom output directory
-python $TT_METAL_HOME/models/experimental/pi0_5/tests/download_pretrained_weights.py \
-    --output-dir /custom/path/weights
+# Download into the standard weights path
+huggingface-cli download lerobot/pi05_base \
+    --local-dir $TT_METAL_HOME/models/experimental/pi0_5/weights/pi05_base
 ```
 
-**Manual Download (if automatic download fails):**
-
-1. Open: https://drive.google.com/drive/folders/1qfY0EBGh_-6Zz-omKPQW6nBcc1Cp2_WN
-2. Download the folder
-3. Extract to: `$TT_METAL_HOME/models/experimental/pi0_5/weights/`
-
-**Alternative: Using command-line tools:**
+Or, symlink an existing HF cache:
 
 ```bash
-# Using gdown
-pip install gdown
-gdown --folder https://drive.google.com/drive/folders/1qfY0EBGh_-6Zz-omKPQW6nBcc1Cp2_WN \
-    -O $TT_METAL_HOME/models/experimental/pi0_5/weights/
-
-# Using rclone (works with private folders)
-rclone config  # Setup Google Drive remote named 'gdrive'
-rclone copy gdrive:pi0_base $TT_METAL_HOME/models/experimental/pi0_5/weights/pi0_base
+ln -s ~/.cache/huggingface/hub/models--lerobot--pi05_base/snapshots/<REVISION> \
+      $TT_METAL_HOME/models/experimental/pi0_5/weights/pi05_base
 ```
 
-After download, verify the structure:
+Verify the structure:
+
 ```
 $TT_METAL_HOME/models/experimental/pi0_5/weights/
-└── pi0_base/
+└── pi05_base/
     ├── model.safetensors
     └── config.json
 ```
+
+> Note: `tests/download_pretrained_weights.py` is a legacy helper for the
+> original π0 Google-Drive checkpoint and is **not** used for π0.5.
 
 ## Running Tests
 
 ### PCC Tests (Accuracy Validation)
 
-PCC (Pearson Correlation Coefficient) tests compare TTNN outputs against PyTorch reference.
-
-**Full Model PCC Test:**
+**Full π0.5 Model PCC Test:**
 
 ```bash
-# Using pytest
-pytest models/experimental/pi0_5/tests/pcc/test_pcc_ttnn_pi0_model.py -v
-```
-
-**Code Flow (what gets tested):**
-
-```
-PI0ModelTTNN.sample_actions()
-│
-├─► self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-│   └─► PrefixEmbeddingTTNN.embed_prefix()
-│       │
-│       ├─► self.embed_image_fn(img)  [backbone.embed_image]
-│       │   └─► PaliGemmaBackboneTTNN.embed_image()
-│       │       ├─► SigLIPVisionTowerTTNN.forward()
-│       │       │   └─► SigLIPBlockTTNN.forward() × 27 layers
-│       │       │       ├─► SigLIPAttentionTTNN.forward()
-│       │       │       └─► SigLIPMLPTTNN.forward()
-│       │       │
-│       │       └─► MultiModalProjectorTTNN.forward() [1152 → 2048]
-│       │
-│       └─► self.embed_language_fn(tokens)  [backbone.embed_language_tokens]
-│           └─► ttnn.embedding(tokens, vlm_embed_tokens)
-│
-├─► self.backbone.forward_vlm(prefix_embs, use_cache=True)
-│   └─► PaliGemmaBackboneTTNN.forward_vlm()
-│       └─► GemmaBlockTTNN.forward() × 18 layers (VLM blocks)
-│           ├─► rms_norm_ttnn()
-│           ├─► GemmaAttentionTTNN.forward()
-│           │   ├─► ttnn.linear() for fused QKV
-│           │   ├─► ttnn.experimental.rotary_embedding() for RoPE
-│           │   └─► ttnn.transformer.scaled_dot_product_attention()
-│           │
-│           └─► GemmaMLPTTNN.forward()
-│               ├─► ttnn.linear() for gate_proj, up_proj
-│               ├─► ttnn.gelu()
-│               └─► ttnn.linear() for down_proj
-│
-├─► [DENOISING LOOP × 10 steps]
-│   │
-│   ├─► self.embed_suffix(state, x_t, timestep)
-│   │   └─► SuffixEmbeddingTTNN.embed_suffix()
-│   │       └─► fuse_action_time MLP + action_embed + state_embed
-│   │
-│   └─► self.backbone.forward_expert(suffix_embs, past_key_values=prefix_kv_cache)
-│       └─► PaliGemmaBackboneTTNN.forward_expert()
-│           └─► GemmaBlockTTNN.forward() × 18 layers (Expert blocks)
-│
-└─► return denoised_actions [batch=1, 50, 32]
+pytest models/experimental/pi0_5/tests/pcc/test_pcc_pi05_model.py -v -s
+# or direct execution
+python models/experimental/pi0_5/tests/pcc/test_pcc_pi05_model.py
 ```
 
 **Component PCC Tests:**
@@ -252,50 +153,57 @@ pytest models/experimental/pi0_5/tests/pcc/test_pcc_siglip.py -v
 pytest models/experimental/pi0_5/tests/pcc/test_pcc_paligemma.py -v
 ```
 
-**Test with Random vs Pretrained Weights:**
-
-```bash
-# Run with pretrained weights only (full validation)
-pytest models/experimental/pi0_5/tests/pcc/test_pcc_suffix.py -v -k "pretrained_weight_true"
-
-# Run with random weights only (fast CI)
-pytest models/experimental/pi0_5/tests/pcc/test_pcc_suffix.py -v -k "pretrained_weight_false"
-```
-
 ### Performance Tests (Benchmarking)
 
 ```bash
-# Full model performance test
-pytest models/experimental/pi0_5/tests/perf/test_perf_ttnn_pi0_model.py -v -s
+# π0.5 performance test (action throughput / latency)
+python models/experimental/pi0_5/tests/perf/test_perf_pi05.py
 
-# Direct execution
-python models/experimental/pi0_5/tests/perf/test_perf_ttnn_pi0_model.py
+# Metal Trace variant
+python models/experimental/pi0_5/tests/perf/test_perf_pi05_trace.py
+
+# Profiling helper
+python models/experimental/pi0_5/tests/perf/profile_pi05.py
 ```
 
-### Performance Test (end-to-end (2CQ + Trace))
+### Performance Test (end-to-end 2CQ + Trace)
+
 ```bash
-# Direct execution
 pytest models/experimental/pi0_5/tests/perf/test_perf_e2e.py
+```
+
+Recommended invocation (Blackhole p150a, device 2, source-built tt-metal):
+
+```bash
+TT_METAL_RUNTIME_ROOT=$TT_METAL_HOME/build_Release/libexec/tt-metalium \
+PI0_DEVICE_ID=2 \
+PYTHONPATH=$TT_METAL_HOME \
+TT_METAL_HOME=$TT_METAL_HOME \
+python models/experimental/pi0_5/tests/perf/test_perf_pi05.py
 ```
 
 ## Demo Scripts
 
-Demo scripts visualize model inference on robotics datasets.
+Demo scripts visualize π0.5 inference on robotics datasets.
+
+- **ALOHA sim** uses MuJoCo-based bimanual setups.
+- **LIBERO** uses the standard LIBERO benchmark suite.
 
 **Extract Sample Images (required first):**
 
 ```bash
-# ImageIO python library plugin PyAv is needed to extract images from videos
-python -m ensurepip --upgrade && python -m pip install imageio[pyav]
+# imageio[pyav] is needed to extract frames from the dataset videos
+python -m pip install "imageio[pyav]"
 
-# Extract ALOHA simulation samples (downloads from HuggingFace)
+# Extract ALOHA (MuJoCo) samples (downloads from HuggingFace)
 python models/experimental/pi0_5/tests/demo/extract_aloha_samples.py
 
 # Extract LIBERO samples (downloads from HuggingFace)
 python models/experimental/pi0_5/tests/demo/extract_libero_samples.py
 ```
 
-This creates sample images in `tests/demo/sample_images/`:
+Output layout:
+
 ```
 sample_images/
 ├── aloha_sim/
@@ -311,7 +219,7 @@ sample_images/
 **Run Demos:**
 
 ```bash
-# ALOHA simulation demo
+# ALOHA (MuJoCo) simulation demo
 python models/experimental/pi0_5/tests/demo/run_aloha_sim_demo.py
 
 # LIBERO demo
@@ -325,9 +233,11 @@ python models/experimental/pi0_5/tests/demo/visualize_demo.py
 
 ### `Checkpoint not found`
 
-Download weights using the script:
+Ensure `pi05_base` is at `$TT_METAL_HOME/models/experimental/pi0_5/weights/pi05_base/`:
+
 ```bash
-python models/experimental/pi0_5/tests/download_pretrained_weights.py
+huggingface-cli download lerobot/pi05_base \
+    --local-dir $TT_METAL_HOME/models/experimental/pi0_5/weights/pi05_base
 ```
 
 ## Model Specifications
@@ -335,11 +245,13 @@ python models/experimental/pi0_5/tests/download_pretrained_weights.py
 | Component | Details |
 |-----------|---------|
 | Vision Encoder | SigLIP (27 transformer blocks, 1152 hidden dim) |
-| VLM Backbone | Gemma 2B (18 transformer blocks) |
-| Action Expert | Gemma 300M (18 transformer blocks) |
+| VLM Backbone | Gemma 2B (18 transformer blocks, static RMSNorm) |
+| Action Expert | Gemma 300M (18 transformer blocks, **adaRMS**) |
 | Image Size | 224×224 |
 | Action Dimension | 32 |
 | Action Horizon | 50 |
+| Denoising Steps | 10 (flow matching) |
+| HF Checkpoint | `lerobot/pi05_base` |
 
 ## License
 
