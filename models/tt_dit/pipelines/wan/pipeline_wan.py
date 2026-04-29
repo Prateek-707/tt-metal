@@ -385,7 +385,7 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
                 weights_dir=os.environ["DEMO_WEIGHTS_T2V"],
             )
         if "DEMO_WEIGHTS_I2V" in os.environ:
-            from pipelines.pipeline_wan_demo_internal import create_pipeline as create_i2v_pipeline
+            from pipelines.pipeline_i2v import create_i2v_pipeline
 
             return create_i2v_pipeline(
                 mesh_device=mesh_device,
