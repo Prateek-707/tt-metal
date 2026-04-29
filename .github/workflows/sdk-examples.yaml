@@ -129,7 +129,7 @@ jobs:
 
       - name: Run examples
         id: test
-        timeout-minutes: 15
+        timeout-minutes: 30
         env:
           TT_METAL_HOME: /usr/libexec/tt-metalium # TODO: Need to get away from env vars!
           TT_METAL_WATCHER: 5
@@ -141,6 +141,10 @@ jobs:
 
           ASAN_BUILD="${{ inputs.build-type == 'ASan' && 'true' || 'false' }}"
 
+          # Per-example timeout in seconds.  ASan+UBSan builds are ~5-10x slower
+          # than Release; 120s is generous for any single SDK example.
+          EXAMPLE_TIMEOUT=120
+
           # Examples with known ASan issues that are skipped until fixed upstream.
           # Each entry is an example directory basename (space-separated).
           #   NoC_tile_transfer: heap-buffer-overflow — src_vec is 2 bytes but the
@@ -148,6 +152,8 @@ jobs:
           #   hello_world_datatypes_kernel: same pattern — init_data is 4 bytes
           #     (1 float) written to a 2048-byte DRAM buffer (#43381)
           ASAN_SKIP_EXAMPLES="NoC_tile_transfer hello_world_datatypes_kernel"
+
+          FAILED_EXAMPLES=""
 
           for example in /usr/share/${{ inputs.product }}/examples/*; do
 
@@ -184,8 +190,16 @@ jobs:
 
             # Clear LD_PRELOAD during build so cmake's compiler checks and
             # ninja/compiler sub-processes don't run under ASan needlessly.
-            LD_PRELOAD="" cmake "${CMAKE_ARGS[@]}"
-            LD_PRELOAD="" cmake --build .
+            # Under ASan the merge with main can introduce header mismatches
+            # (e.g. a new tt-metalium header not yet packaged in the dev deb).
+            # Tolerate compile failures: warn and continue instead of aborting
+            # the whole job — that way the remaining examples still get tested.
+            if ! LD_PRELOAD="" cmake "${CMAKE_ARGS[@]}" || ! LD_PRELOAD="" cmake --build .; then
+              echo "::endgroup::"
+              echo "::warning::${example_name} failed to compile — skipping"
+              FAILED_EXAMPLES="${FAILED_EXAMPLES} ${example_name}(build)"
+              continue
+            fi
             echo "::endgroup::"
 
             # Find and run the built executable
@@ -200,7 +214,24 @@ jobs:
               # immediate abort.  LD_LIBRARY_PATH (set in the env step) is
               # enough for the dynamic linker to find the UBSan/LSan .so files
               # that the installed tt-metal shared libraries depend on.
-              "$exe"
+              #
+              # Wrap each example with `timeout` to prevent a single hung
+              # example (e.g. matmul under ASan) from consuming the entire
+              # job timeout.
+              rc=0
+              timeout "${EXAMPLE_TIMEOUT}" "$exe" || rc=$?
+              if [ $rc -eq 124 ]; then
+                echo "::error::${exe_basename} timed out after ${EXAMPLE_TIMEOUT}s"
+                FAILED_EXAMPLES="${FAILED_EXAMPLES} ${exe_basename}(timeout)"
+              elif [ $rc -ne 0 ]; then
+                echo "::error::${exe_basename} failed with exit code $rc"
+                FAILED_EXAMPLES="${FAILED_EXAMPLES} ${exe_basename}(rc=$rc)"
+              fi
               echo "::endgroup::"
             done
           done
+
+          if [ -n "$FAILED_EXAMPLES" ]; then
+            echo "::error::Failed examples:${FAILED_EXAMPLES}"
+            exit 1
+          fi
