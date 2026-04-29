@@ -113,7 +113,7 @@ jobs:
           # Skip the import smoke-test for ASan builds: the wheel is only used
           # for Sphinx autodoc and the manylinux environment cannot reliably
           # LD_PRELOAD the ASan runtime before Python starts.
-          CIBW_TEST_COMMAND: ${{ inputs.build-type == 'ASan' && '' || 'bash {project}/.github/scripts/test-wheel-import.sh' }}
+          CIBW_TEST_COMMAND: ${{ inputs.build-type == 'ASan' && '' || 'python -c "import ttnn"' }}
           CIBW_MANYLINUX_X86_64_IMAGE: harbor.ci.tenstorrent.net/${{ inputs.docker-image || 'docker-image-unresolved!' }}
 
       - name: 📦 Pack CPM cache
