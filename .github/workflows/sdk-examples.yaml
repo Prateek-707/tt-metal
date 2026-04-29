@@ -178,11 +178,14 @@ jobs:
             for exe in $exec_path; do
               exe_basename=$(basename "$exe")
               echo "::group::${exe_basename} - run"
-              if [ "$ASAN_BUILD" = "true" ]; then
-                LD_PRELOAD="${ASAN_LIB}" "$exe"
-              else
-                "$exe"
-              fi
+              # NOTE: Do NOT LD_PRELOAD the ASan runtime here.  The example was
+              # compiled with -fsanitize=address so it already links the ASan
+              # runtime statically.  Preloading the shared ASan .so on top of
+              # that causes "linked against incompatible ASan runtimes" and an
+              # immediate abort.  LD_LIBRARY_PATH (set in the env step) is
+              # enough for the dynamic linker to find the UBSan/LSan .so files
+              # that the installed tt-metal shared libraries depend on.
+              "$exe"
               echo "::endgroup::"
             done
           done
