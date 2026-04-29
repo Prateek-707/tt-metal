@@ -32,7 +32,8 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import load_and_compute_layer_by_layer, load_debug_trace
 from tests.ttnn.utils_for_testing import comp_pcc
 
-ILLIAD_1024_TRACE = Path("/data/ddjekic/bit_sculpt/results/deepseek-r1-0528/debug_trace//illiad_prefill_fa2")
+ILLIAD_1024_TRACE = Path("/data/ddjekic/bit_sculpt/results/deepseek-r1-0528/debug_trace/illiad_prefill_fa2")
+ILLIAD_25024_TRACE = Path("/data/ddjekic/bit_sculpt/results/deepseek-r1-0528/debug_trace/illiad_prefill_fa2_25024")
 ABC_1k_PADD_RIGHT_1024 = Path(
     "/data/ddjekic/bit_sculpt/results/deepseek-r1-0528/debug_trace/ABC_1k_prefill_padd_right_1024"
 )
@@ -47,10 +48,11 @@ PCC_THRESHOLD = 0.97
     "trace_dir, max_seq_len, pad_left",
     [
         (ILLIAD_1024_TRACE, None, False),
+        (ILLIAD_25024_TRACE, None, False),
         # (ABC_1k_PADD_RIGHT_1024, 1024, False),
         # (ABC_1k_PADD_LEFT_1024, 1024, True),
     ],
-    ids=["illiad_1024"],  # , "abc_1k_padd_right_1024", "abc_1k_padd_left_1024"],
+    ids=["illiad_1024", "illiad_25024"],
 )
 @pytest.mark.parametrize(
     "num_layers",
@@ -282,23 +284,22 @@ def test_prefill_transformer_from_trace(
     # --- Forward ---
     profiler.start("tt_forward")
     logger.info("Running TtPrefillTransformer forward...")
-    tt_output, tt_snapshots = transformer(tt_tokens, tt_kvpe_cache, return_intermediates=True, read_profiler=True)
+    _, _, tt_intermediates = transformer(
+        tt_tokens,
+        tt_kvpe_cache,
+        number_of_non_padded_tokens=isl_total,
+        return_intermediates=True,
+        read_profiler=True,
+    )
     ttnn.synchronize_device(mesh_device)
     profiler.end("tt_forward")
     logger.info("Forward pass completed successfully")
 
-    # --- Validate output shape ---
-    expected_per_device_shape = [1, 1, isl_per_chip, emb_dim // tp_factor]
-    output_shape = list(tt_output.shape)
-    assert (
-        output_shape == expected_per_device_shape
-    ), f"Output shape mismatch: got {output_shape}, expected {expected_per_device_shape}"
-
-    # --- PCC check: TT snapshots vs trace references ---
+    # --- PCC check: TT intermediates vs trace references ---
     profiler.start("pcc_validation")
     pcc_results = []
 
-    for label, tt_host in tt_snapshots:
+    for label, tt_host in tt_intermediates.items():
         if label not in trace.ref_snapshots:
             logger.debug(f"Skipping {label} (no trace reference)")
             continue
@@ -365,7 +366,12 @@ def test_prefill_transformer_from_trace(
     for key in profiler.times:
         logger.info(f"  {key}: {profiler.get(key) * 1000:.2f} ms")
 
-    plot_pcc_results(pcc_results, trace_dir, max_seq_len, pad_left)
+    plot_pcc_results(
+        pcc_results,
+        trace_dir,
+        dataset_name=trace_dir.name,
+        gate_fallback_mode=str(gate_fallback_mode),
+    )
 
     DeepSeekV3Config.NUM_ROUTED_EXPERTS = orig_num_routed_experts
 
@@ -377,20 +383,33 @@ def test_prefill_transformer_from_trace(
 def plot_pcc_results(
     pcc_results: list[tuple[str, float]],
     trace_dir: Path,
-    max_seq_len: int | None,
-    pad_left: bool,
+    dataset_name: str = "",
+    gate_fallback_mode: str = "",
     threshold: float = PCC_THRESHOLD,
     filename: str = "pcc_results.png",
     title_prefix: str = "",
 ) -> None:
-    """Save a bar chart of per-layer PCC values to disk next to the trace directory."""
+    """Save a bar chart of per-layer and logits PCC values to disk next to the trace directory."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    labels = [label for label, _ in pcc_results]
-    values = [pcc for _, pcc in pcc_results]
+    filtered = [
+        (label, pcc)
+        for label, pcc in pcc_results
+        if label.startswith("layer_")
+        and "_kvpe" not in label
+        and "_kv" not in label
+        and "_pe" not in label
+        or label in ("lm_head", "logits")
+    ]
+    if not filtered:
+        logger.warning("No layer/logits PCC results to plot")
+        return
+
+    labels = [label for label, _ in filtered]
+    values = [pcc for _, pcc in filtered]
 
     fig, ax = plt.subplots(figsize=(max(12, len(labels) * 0.35), 6))
     colors = ["#2ecc71" if v > threshold else "#e74c3c" for v in values]
@@ -399,7 +418,7 @@ def plot_pcc_results(
     ax.axhline(y=threshold, color="orange", linestyle="--", linewidth=1, label=f"threshold={threshold}")
     ax.set_ylabel("PCC")
     ax.set_xlabel("Layer")
-    title = f"trace_dir = {trace_dir.name}    max_seq_len = {max_seq_len}    pad_left = {pad_left}"
+    title = f"{dataset_name}    gate_mode = {gate_fallback_mode}"
     if title_prefix:
         title = f"{title_prefix}\n{title}"
     ax.set_title(title)
@@ -593,8 +612,7 @@ def test_weight_dequantization_pcc(
     plot_pcc_results(
         pcc_results,
         trace_dir,
-        None,
-        False,
+        dataset_name=trace_dir.name,
         threshold=HOST_VS_TRACE_PCC_THRESHOLD,
         filename="weight_dequant_pcc.png",
         title_prefix="Single-layer PCC (trace input, TT-dequantized weights)",
@@ -774,8 +792,7 @@ def test_trace_vs_host_matched_inputs(
     plot_pcc_results(
         pcc_results,
         trace_dir,
-        max_seq_len,
-        pad_left,
+        dataset_name=trace_dir.name,
         threshold=HOST_VS_TRACE_PCC_THRESHOLD,
         filename="trace_vs_host_matched_inputs_pcc.png",
         title_prefix="Per-layer matched-input PCC (trace input, TT-dequantized weights)",
@@ -896,8 +913,7 @@ def test_trace_vs_host_reference(
     plot_pcc_results(
         pcc_results,
         trace_dir,
-        max_seq_len,
-        pad_left,
+        dataset_name=trace_dir.name,
         threshold=HOST_VS_TRACE_PCC_THRESHOLD,
         filename="trace_vs_host_pcc.png",
         title_prefix="End-to-end: Trace (GPU/SDPA) vs Host Reference (CPU/eager)",

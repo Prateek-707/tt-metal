@@ -875,19 +875,33 @@ def load_debug_trace(trace_dir: Path, num_layers: int | None = None) -> DebugTra
     logger.info(f"Loaded {token_ids.shape[1]} tokens from {trace_dir.name}")
 
     ref_snapshots = {}
-    hs_path = trace_dir / "hidden_states.safetensors"
-    with safe_open(hs_path, framework="pt") as f:
+    hs_dir = trace_dir / "hidden_states"
+    hs_flat = trace_dir / "hidden_states.safetensors"
+    per_layer_format = hs_dir.is_dir()
+
+    if per_layer_format:
         for i in range(num_layers):
-            key = f"decoder_output_layer_{i}"
-            ref_snapshots[f"layer_{i}"] = f.get_tensor(key).unsqueeze(0)  # [1, seq, hidden]
-    logger.info(f"Loaded {len(ref_snapshots)} layer snapshots from hidden_states.safetensors")
+            layer_path = hs_dir / f"layer_{i}.safetensors"
+            with safe_open(layer_path, framework="pt") as f:
+                key = f"decoder_output_layer_{i}"
+                ref_snapshots[f"layer_{i}"] = f.get_tensor(key).unsqueeze(0)
+        logger.info(f"Loaded {len(ref_snapshots)} layer snapshots from hidden_states/ (per-layer files)")
+    else:
+        with safe_open(hs_flat, framework="pt") as f:
+            for i in range(num_layers):
+                key = f"decoder_output_layer_{i}"
+                ref_snapshots[f"layer_{i}"] = f.get_tensor(key).unsqueeze(0)
+        logger.info(f"Loaded {len(ref_snapshots)} layer snapshots from hidden_states.safetensors")
 
     ref_kvpe_list = []
-    kv_path = trace_dir / "kv_cache.safetensors"
-    with safe_open(kv_path, framework="pt") as f:
-        available_keys = set(f.keys())
-        # Prefer post-transform KV which matches TT KVPE cache: [RMSNorm(kv_nope) | RoPE(k_pe)]
-        use_post_transform = f"kv_post_transform_layer_0" in available_keys
+    kv_dir = trace_dir / "kv_cache"
+    kv_flat = trace_dir / "kv_cache.safetensors"
+
+    if per_layer_format and kv_dir.is_dir():
+        # Detect key prefix from the first layer file
+        with safe_open(kv_dir / "layer_0.safetensors", framework="pt") as f:
+            available_keys = set(f.keys())
+        use_post_transform = "kv_post_transform_layer_0" in available_keys
         key_prefix = "kv_post_transform_layer_" if use_post_transform else "compressed_kv_layer_"
         if not use_post_transform:
             logger.warning(
@@ -895,11 +909,27 @@ def load_debug_trace(trace_dir: Path, num_layers: int | None = None) -> DebugTra
                 "KVPE PCC will be unreliable. Re-generate the trace to fix."
             )
         for i in range(num_layers):
-            key = f"{key_prefix}{i}"
-            kv = f.get_tensor(key)  # [seq, head_dim]
-            ref_kvpe_list.append(kv.unsqueeze(0).unsqueeze(0))  # [1, 1, seq, head_dim]
-    kv_format = "post-transform" if use_post_transform else "pre-transform (legacy)"
-    logger.info(f"Loaded {len(ref_kvpe_list)} KVPE layers from kv_cache.safetensors ({kv_format})")
+            layer_path = kv_dir / f"layer_{i}.safetensors"
+            with safe_open(layer_path, framework="pt") as f:
+                kv = f.get_tensor(f"{key_prefix}{i}")
+                ref_kvpe_list.append(kv.unsqueeze(0).unsqueeze(0))
+        kv_format = "post-transform" if use_post_transform else "pre-transform (legacy)"
+        logger.info(f"Loaded {len(ref_kvpe_list)} KVPE layers from kv_cache/ (per-layer, {kv_format})")
+    else:
+        with safe_open(kv_flat, framework="pt") as f:
+            available_keys = set(f.keys())
+            use_post_transform = "kv_post_transform_layer_0" in available_keys
+            key_prefix = "kv_post_transform_layer_" if use_post_transform else "compressed_kv_layer_"
+            if not use_post_transform:
+                logger.warning(
+                    "kv_post_transform not found in trace — falling back to compressed_kv (pre-RMSNorm, pre-RoPE). "
+                    "KVPE PCC will be unreliable. Re-generate the trace to fix."
+                )
+            for i in range(num_layers):
+                kv = f.get_tensor(f"{key_prefix}{i}")
+                ref_kvpe_list.append(kv.unsqueeze(0).unsqueeze(0))
+        kv_format = "post-transform" if use_post_transform else "pre-transform (legacy)"
+        logger.info(f"Loaded {len(ref_kvpe_list)} KVPE layers from kv_cache.safetensors ({kv_format})")
 
     logits = None
     logits_path = trace_dir / "logits.safetensors"
