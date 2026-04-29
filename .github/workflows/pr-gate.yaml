@@ -68,8 +68,7 @@ concurrency:
     ${{ github.workflow }}-
     ${{ (github.ref_protected && github.run_id)
         || github.event.pull_request.number
-        || github.ref }}-
-    ${{ 'ASan' || 'default' }}
+        || github.ref }}-default
   cancel-in-progress: true
 
 permissions:
