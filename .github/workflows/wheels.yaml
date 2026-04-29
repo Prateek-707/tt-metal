@@ -110,8 +110,10 @@ jobs:
             CIBW_ENABLE_LTO="${{ inputs.enable-lto && 'ON' || 'OFF' }}"
           CIBW_BEFORE_BUILD: "mkdir -p /tmp/ccache && ccache -z && ccache -p"
           CIBW_BEFORE_TEST: ccache -s
-          CIBW_TEST_COMMAND: >-
-            bash {project}/.github/scripts/test-wheel-import.sh
+          # Skip the import smoke-test for ASan builds: the wheel is only used
+          # for Sphinx autodoc and the manylinux environment cannot reliably
+          # LD_PRELOAD the ASan runtime before Python starts.
+          CIBW_TEST_COMMAND: ${{ inputs.build-type == 'ASan' && '' || 'bash {project}/.github/scripts/test-wheel-import.sh' }}
           CIBW_MANYLINUX_X86_64_IMAGE: harbor.ci.tenstorrent.net/${{ inputs.docker-image || 'docker-image-unresolved!' }}
 
       - name: 📦 Pack CPM cache
