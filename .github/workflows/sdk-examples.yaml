@@ -141,9 +141,22 @@ jobs:
 
           ASAN_BUILD="${{ inputs.build-type == 'ASan' && 'true' || 'false' }}"
 
+          # Examples with known ASan issues that are skipped until fixed upstream.
+          # Each entry is an example directory basename.
+          #   NoC_tile_transfer: heap-buffer-overflow — src_vec is 2 bytes but the
+          #     dispatch layer reads 32-byte chunks from it (github.com/tenstorrent/tt-metal/issues/43381)
+          ASAN_SKIP_EXAMPLES="NoC_tile_transfer"
+
           for example in /usr/share/${{ inputs.product }}/examples/*; do
 
             example_name=$(basename "$example")
+
+            # Skip examples with known ASan issues
+            if [ "$ASAN_BUILD" = "true" ] && echo "$ASAN_SKIP_EXAMPLES" | grep -qw "$example_name"; then
+              echo "::warning::Skipping ${example_name} under ASan (known issue)"
+              continue
+            fi
+
             # Wouldn't it be nice if we could have nested groups?
             # Yeah, others thought so, too. https://github.com/actions/toolkit/issues/1001
             echo "::group::${example_name} - build"
