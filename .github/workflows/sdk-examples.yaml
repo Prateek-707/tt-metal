@@ -143,9 +143,14 @@ jobs:
               # The examples must use the same flags so the sanitizer runtimes match.
               # Use an array so flags with spaces are passed correctly to cmake.
               SANITIZE_FLAGS="-fno-omit-frame-pointer -fsanitize=address,leak,undefined"
+              # clang-20 treats narrowing conversions as errors (-Wc++11-narrowing).
+              # The installed examples (e.g. noc_tile_transfer.cpp) pass DeviceAddr
+              # (unsigned long) into initializer lists expecting unsigned int — valid
+              # under gcc-12 but rejected by clang. Suppress until the examples are
+              # fixed upstream.
               CMAKE_ARGS+=(
                 "-DCMAKE_C_FLAGS=${SANITIZE_FLAGS}"
-                "-DCMAKE_CXX_FLAGS=${SANITIZE_FLAGS}"
+                "-DCMAKE_CXX_FLAGS=${SANITIZE_FLAGS} -Wno-c++11-narrowing"
                 "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,leak,undefined"
               )
             fi
