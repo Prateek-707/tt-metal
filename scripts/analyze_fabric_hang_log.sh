@@ -581,6 +581,73 @@ else:
 "
 echo ""
 
+# ─── DISPATCH CASCADE (FIX PA/PB/PC) ───
+echo "=== DISPATCH CASCADE (500ms fw_launch_addr stale — FIX PA/PB/PC) ==="
+python3 -c "
+import re, sys, collections
+with open('$CLEAN') as f:
+    lines = f.readlines()
+
+timeout_events = []
+force_reset_events = []
+fix_aq_events = []
+fix_pa_events = []
+per_device_cores = collections.defaultdict(set)
+
+for line in lines:
+    if re.search(r'Timeout \(500 ms\) waiting for physical cores', line):
+        msg = re.sub(r'^.*\|\s*(Metal|Test|Fabric|Always|critical)\s*\|\s*', '', line).rstrip()
+        timeout_events.append(msg[:140])
+        dev_m = re.search(r'Device (\d+):', msg)
+        cores_m = re.search(r'finish: ([0-9, -]+)', msg)
+        if dev_m and cores_m:
+            dev = dev_m.group(1)
+            cores = cores_m.group(1).strip()
+            per_device_cores[dev].add(cores)
+    elif re.search(r'Force-resetting stale ETH cores on device \d+ to prevent', line):
+        msg = re.sub(r'^.*\|\s*(Metal|Test|Fabric|Always)\s*\|\s*', '', line).rstrip()
+        force_reset_events.append(msg[:140])
+    elif re.search(r'FIX AQ.*Failed to init remote device', line):
+        fix_aq_events.append(line.rstrip())
+    elif re.search(r'FIX PA|erisc_app_still_running.*force.reset|fw_launch_addr.*cleared', line, re.I):
+        msg = re.sub(r'^.*\|\s*(Metal|Test|Fabric|Always)\s*\|\s*', '', line).rstrip()
+        fix_pa_events.append(msg[:140])
+
+total_cascades = len(timeout_events)
+total_force_resets = len(force_reset_events)
+fix_aq_count = len(fix_aq_events)
+
+if total_cascades == 0:
+    print('  (no 500ms dispatch cascade detected — FIX PA/PB/PC appear effective)')
+else:
+    print(f'  [CASCADE DETECTED] {total_cascades} x 500ms timeout(s), {total_force_resets} force-reset(s)')
+    print(f'  FIX AQ overhead: {fix_aq_count} x 5s UMD timeout(s) = ~{fix_aq_count * 5}s total')
+    print(f'  Estimated cascade overhead: {total_cascades * 0.5 + fix_aq_count * 5:.0f}s ({(total_cascades * 0.5 + fix_aq_count * 5)/60:.1f} min)')
+    print()
+    print('  Affected devices and core coordinates:')
+    for dev in sorted(per_device_cores.keys(), key=int):
+        for core_set in per_device_cores[dev]:
+            print(f'    Device {dev}: {core_set}')
+    print()
+    if fix_pa_events:
+        print(f'  FIX PA mitigation active ({len(fix_pa_events)} event(s)):')
+        seen = set()
+        for msg in fix_pa_events:
+            key = re.sub(r'\d+', 'N', msg)
+            if key not in seen:
+                seen.add(key)
+                print(f'    {msg}')
+    else:
+        print('  FIX PA mitigation: NOT detected in log')
+    print()
+    if total_cascades > 1:
+        print('  [ROOT CAUSE] fw_launch_addr not cleared after fabric teardown force-reset.')
+        print('  FIX PC (fabric_firmware_initializer.cpp Phase 2.5) should eliminate this.')
+        print('  If FIX PC is present and cascade persists, check: write_core_immediate')
+        print('  failed silently for affected channel coordinates (catch(...) swallows it).')
+"
+echo ""
+
 # ─── ERRORS/WARNINGS ───
 echo "=== ERRORS/WARNINGS (filtered, deduplicated) ==="
 grep -iE '(warning|error|TT_THROW|TT_FATAL|Fatal|Abort)' "$CLEAN" | \
@@ -701,6 +768,7 @@ HAS_RELAY_BROKEN=$(grep -c 'relay.*path.*broken\|fabric_relay_path_broken_' "$CL
 HAS_P4_TIMEOUT=$(grep -cE 'Phase 4.*TIMEOUT|Phase 4.*timeout|MUX.*timeout|Timeout.*MUX|Timeout.*MUX READY_FOR_TRAFFIC|MUX READY_FOR_TRAFFIC.*[Tt]imeout|Timeout waiting for fabric MUX' "$CLEAN" 2>/dev/null || echo 0)
 HAS_EXCEPTION=$(grep -cE 'TT_THROW|TT_FATAL|Fatal|Abort' "$CLEAN" 2>/dev/null || echo 0)
 HAS_FORCE_RESET=$(grep -c 'assert_risc_reset_at_core\|force.reset' "$CLEAN" 2>/dev/null || echo 0)
+HAS_DISPATCH_CASCADE=$(grep -c 'Timeout (500 ms) waiting for physical cores' "$CLEAN" 2>/dev/null || echo 0)
 FIX_Z=$(grep -c 'is_fabric_relay_path_broken\|relay.*broken.*completion_queue\|CQ.*relay.*broken' "$CLEAN" 2>/dev/null || echo 0)
 FIX_AB=$(grep -cE 'hard-reset.*MMIO|RiscFirmwareInitializer.*teardown|MMIO ETH.*reset|fabric_teardown_timed_out_.*set.*device|FIX AB extension' "$CLEAN" 2>/dev/null || echo 0)
 FIX_AD=$(grep -cE 'rescue_stuck_dispatch_cores.*hard.*reset|hard BRISC reset|performing hard BRISC reset' "$CLEAN" 2>/dev/null || echo 0)
@@ -709,7 +777,13 @@ FIX_AA=$(grep -ciE 'FIX AA|relay path broken.*skipping AllGather|skipping AllGat
 FIX_V=$(grep -cE 'FIX V|Setting fabric_relay_path_broken_=true to skip relay ops in subsequent quiesce|Phase 5.*timeout.*0x0.*non-MMIO|status still 0x0 on non-MMIO device' "$CLEAN" 2>/dev/null || echo 0)
 RELAY_RESTORED=$(grep -c 'relay-broken flag reset by configure_fabric' "$CLEAN" 2>/dev/null || echo 0)
 
-if [[ "${HAS_RELAY_BROKEN:-0}" -gt 0 ]]; then
+if [[ "${HAS_DISPATCH_CASCADE:-0}" -gt 0 ]]; then
+    DIAGNOSIS="500ms dispatch cascade (FIX PA/PB/PC pattern): ${HAS_DISPATCH_CASCADE} Timeout(500ms)
+events on ETH dispatch cores. Root cause: fw_launch_addr not cleared after fabric teardown
+force-reset. FIX PC (fabric_firmware_initializer.cpp Phase 2.5) should prevent this.
+If FIX PC is committed, the cascade may persist for channels where write_core_immediate
+failed silently (catch(...) swallows it). Check DISPATCH CASCADE section above."
+elif [[ "${HAS_RELAY_BROKEN:-0}" -gt 0 ]]; then
     DIAGNOSIS="UMD relay path breakdown (fabric_relay_path_broken_ set). After Phase 3 loaded
 fabric firmware on the MMIO device's relay ERISCs, subsequent non-MMIO reads via those
 relay channels either timed out (5s each) or hung indefinitely. Check RELAY PATH BROKEN
@@ -744,6 +818,9 @@ Last logged action: $LAST_METAL_MSG
 
 Diagnosis: $DIAGNOSIS
 SUMMARY_EOF
+if [ "${HAS_DISPATCH_CASCADE:-0}" -gt 0 ]; then
+    echo "  => [DISPATCH CASCADE] ${HAS_DISPATCH_CASCADE} x 500ms fw_launch_addr stale timeout(s) — FIX PC needed in fabric teardown Phase 2.5"
+fi
 if [ "${FIX_Z:-0}" -gt 0 ]; then
     echo "  => FIX Z triggered: relay path broken check in read_completion_queue_event — test was skipped or fast-failed"
 fi
