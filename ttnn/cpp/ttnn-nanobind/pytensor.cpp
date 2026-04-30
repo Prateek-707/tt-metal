@@ -1592,6 +1592,112 @@ void pytensor_module(nb::module_& mod) {
             [](Tensor& self, std::size_t tensor_id) { self.tensor_id = tensor_id; });
 
     mod.def(
+        "experimental_allocate_on_single_device",
+        [](const Tensor& host_tensor,
+           tt::tt_metal::distributed::MeshDevice* mesh_device,
+           const tt::tt_metal::distributed::MeshCoordinate& coord,
+           const MemoryConfig& mem_config) -> Tensor {
+            TT_FATAL(
+                host_tensor.storage_type() == StorageType::HOST,
+                "experimental_allocate_on_single_device expects a host tensor (used to derive the spec/dtype/layout)");
+
+            auto tensor_spec = TensorSpec(
+                host_tensor.logical_shape(),
+                TensorLayout(host_tensor.dtype(), host_tensor.tensor_spec().page_config(), mem_config));
+
+            TT_FATAL(
+                experimental::per_core_allocation::is_per_core_allocation(tensor_spec.compute_buffer_sharding_args()),
+                "experimental_allocate_on_single_device requires per-core allocation sharding config");
+
+            auto mesh_buffer = experimental::per_core_allocation::create_on_single_device(
+                tt::tt_metal::distributed::ReplicatedBufferConfig{
+                    .size = tensor_spec.compute_packed_buffer_size_bytes()},
+                tt::tt_metal::distributed::DeviceLocalBufferConfig{
+                    .page_size = tensor_spec.compute_page_size_bytes(),
+                    .buffer_type = mem_config.buffer_type(),
+                    .sharding_args = tensor_spec.compute_buffer_sharding_args(),
+                },
+                mesh_device,
+                coord);
+
+            TensorTopology topology(
+                tt::tt_metal::distributed::MeshShape(1, 1),
+                {tt::tt_metal::distributed::MeshMapperConfig::Replicate{}},
+                {coord});
+            DeviceStorage device_storage(MeshTensor(std::move(mesh_buffer), tensor_spec, std::move(topology)), {coord});
+            return Tensor(std::move(device_storage));
+        },
+        nb::arg("host_tensor"),
+        nb::arg("mesh_device"),
+        nb::arg("coord"),
+        nb::arg("memory_config"),
+        R"doc(
+        Allocate a single-coord per-core tensor on a mesh device without copying data.
+
+        Returns an empty (allocated but unwritten) device tensor whose spec is derived from
+        ``host_tensor``'s dtype/layout and the supplied ``memory_config``.  Pair with
+        :func:`experimental_copy_host_to_single_device` to write the bytes — splitting
+        allocate from write lets callers batch per-coord writes through a fast-dispatch
+        context.
+    )doc");
+
+    mod.def(
+        "experimental_copy_host_to_single_device",
+        [](const Tensor& host_tensor, const Tensor& device_tensor, bool blocking) -> void {
+            TT_FATAL(
+                host_tensor.storage_type() == StorageType::HOST,
+                "experimental_copy_host_to_single_device expects a host source tensor");
+            TT_FATAL(
+                device_tensor.storage_type() == StorageType::DEVICE,
+                "experimental_copy_host_to_single_device expects an allocated device target tensor");
+
+            const auto& coords = device_tensor.device_storage().get_coords();
+            TT_FATAL(
+                coords.size() == 1,
+                "experimental_copy_host_to_single_device expects a single-coord device tensor (got {} coords)",
+                coords.size());
+            const auto& coord = coords.front();
+
+            auto mesh_buffer = device_tensor.device_storage().get_mesh_tensor().mesh_buffer_invariant_breaking();
+
+            const auto& host_storage = host_tensor.host_storage();
+            TT_FATAL(
+                host_storage.buffer().shape() == tt::tt_metal::distributed::MeshShape(1, 1),
+                "experimental_copy_host_to_single_device expects a single-shard host tensor, got shape ({}, {})",
+                host_storage.buffer().shape()[0],
+                host_storage.buffer().shape()[1]);
+            auto host_buffer = host_storage.buffer().get_shard(tt::tt_metal::distributed::MeshCoordinate(0, 0));
+            TT_FATAL(host_buffer.has_value(), "Host tensor has no data");
+            const auto expected_bytes = device_tensor.tensor_spec().compute_packed_buffer_size_bytes();
+            TT_FATAL(
+                host_buffer->view_bytes().size() == expected_bytes,
+                "Host data size ({}) does not match expected packed buffer size ({})",
+                host_buffer->view_bytes().size(),
+                expected_bytes);
+
+            tt::tt_metal::distributed::ShardDataTransfer transfer{coord};
+            transfer.host_data(host_buffer->view_bytes().data());
+            transfer.region(BufferRegion(0, host_buffer->view_bytes().size()));
+
+            mesh_buffer->device()->mesh_command_queue().enqueue_write_shards(mesh_buffer, {transfer}, blocking);
+        },
+        nb::arg("host_tensor"),
+        nb::arg("device_tensor"),
+        nb::arg("blocking") = true,
+        R"doc(
+        Write a host tensor's bytes into a previously-allocated single-coord device tensor.
+
+        Pair with :func:`experimental_allocate_on_single_device`.  When called inside a
+        :func:`ttnn.device.setup_fast_dispatch` context with ``blocking=False``, the
+        write goes through fast dispatch; outside the context it goes through slow
+        dispatch.  ``blocking=True`` waits for the queue to drain before returning.
+
+        The caller is responsible for keeping ``host_tensor`` alive until the queue
+        actually consumes the data (i.e. either ``blocking=True`` or until a subsequent
+        synchronization point such as exiting the fast-dispatch context).
+    )doc");
+
+    mod.def(
         "experimental_to_single_device",
         [](const Tensor& host_tensor,
            tt::tt_metal::distributed::MeshDevice* mesh_device,
@@ -1653,6 +1759,10 @@ void pytensor_module(nb::module_& mod) {
         R"doc(
         Write a host tensor to a single device within a mesh (experimental per-core allocation).
         Allocates on the target device's own allocator and writes data.
+
+        Convenience wrapper equivalent to
+        :func:`experimental_allocate_on_single_device` followed by
+        :func:`experimental_copy_host_to_single_device` with ``blocking=True``.
     )doc");
 
     mod.def(

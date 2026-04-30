@@ -10,6 +10,7 @@ Tests the two-level allocator architecture:
 - Per-core and lockstep allocations never overlap on any device
 """
 
+import pytest
 import torch
 from loguru import logger
 
@@ -604,4 +605,117 @@ def test_divergent_multi_core_per_device_then_lockstep(mesh_device):
         assert not _addr_ranges_overlap(dev1_addrs[core_idx], dev1_sizes[core_idx], ls_addrs[1], ls_size), (
             f"Device 1 core {core_idx}: overlap "
             f"per_core=[{dev1_addrs[core_idx]:#x}, +{dev1_sizes[core_idx]}) vs lockstep=[{ls_addrs[1]:#x}, +{ls_size})"
+        )
+
+
+# --- Allocate / copy split (used by deferred-write fast-dispatch upload path) ---
+
+
+def _arange_host(shard_bytes, start=0):
+    """Build a 1×N uint8 host tensor with arange(start..start+N)."""
+    data = ((torch.arange(shard_bytes, dtype=torch.int64) + start) % 256).to(torch.uint8).reshape(1, shard_bytes)
+    return ttnn.from_torch(data, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT), data
+
+
+def _per_core_mem_config(core, shard_bytes):
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+        [1, shard_bytes],
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    mem_config.experimental_set_per_core_allocation(True)
+    return mem_config
+
+
+def test_allocate_then_copy_blocking_round_trip(mesh_device):
+    """experimental_allocate_on_single_device + experimental_copy_host_to_single_device(blocking=True)
+    must produce the same bytes on the device as the legacy single-call composition."""
+    core = ttnn.CoreCoord(1, 1)
+    shard_bytes = 4096
+    coord = ttnn.MeshCoordinate(0, 0)
+    mem_config = _per_core_mem_config(core, shard_bytes)
+
+    host, expected = _arange_host(shard_bytes)
+    dev = ttnn._ttnn.tensor.experimental_allocate_on_single_device(host, mesh_device, coord, mem_config)
+
+    # Address must already be valid: allocation reserved L1 even though no bytes were written.
+    addr_before = dev.experimental_per_core_buffer_address(core)
+    assert addr_before > 0, "allocate-only call did not reserve a per-core L1 address"
+
+    ttnn._ttnn.tensor.experimental_copy_host_to_single_device(host, dev, blocking=True)
+
+    addr_after = dev.experimental_per_core_buffer_address(core)
+    assert addr_after == addr_before, "buffer address changed across the deferred write"
+
+    result = ttnn.to_torch(ttnn.from_device(dev))
+    assert torch.equal(
+        result, expected
+    ), f"Round-trip mismatch. expected first 8={expected[0, :8].tolist()}, got first 8={result[0, :8].tolist()}"
+
+
+def test_split_matches_legacy_to_single_device(mesh_device):
+    """The allocate+copy split must be byte-equivalent to the legacy
+    experimental_to_single_device call (which still exists as a back-compat composition)."""
+    core = ttnn.CoreCoord(2, 0)
+    shard_bytes = 2048
+    coord = ttnn.MeshCoordinate(0, 0)
+    mem_config = _per_core_mem_config(core, shard_bytes)
+
+    host_a, expected = _arange_host(shard_bytes, start=7)
+    host_b, _ = _arange_host(shard_bytes, start=7)
+
+    legacy = ttnn._ttnn.tensor.experimental_to_single_device(host_a, mesh_device, coord, mem_config)
+    legacy_bytes = ttnn.to_torch(ttnn.from_device(legacy))
+    legacy.deallocate()
+
+    split = ttnn._ttnn.tensor.experimental_allocate_on_single_device(host_b, mesh_device, coord, mem_config)
+    ttnn._ttnn.tensor.experimental_copy_host_to_single_device(host_b, split, blocking=True)
+    split_bytes = ttnn.to_torch(ttnn.from_device(split))
+
+    assert torch.equal(legacy_bytes, expected), "legacy path did not round-trip the host data"
+    assert torch.equal(split_bytes, legacy_bytes), "split allocate+copy did not match legacy bytes"
+
+
+def test_copy_inside_fast_dispatch_round_trip(mesh_device):
+    """Multiple per-coord allocations followed by non-blocking writes inside a
+    setup_fast_dispatch context must all complete and round-trip correctly.
+    This is the FD code path that flush_pending_uploads exercises in the demo.
+
+    Requires the mesh to have been opened in slow-dispatch mode
+    (``TT_METAL_SLOW_DISPATCH_MODE=1``) so that ``setup_fast_dispatch`` can
+    elevate it to FD; otherwise we skip — the blocking-write fallback is
+    covered by ``test_allocate_then_copy_blocking_round_trip``.
+    """
+    import os
+
+    if os.environ.get("TT_METAL_SLOW_DISPATCH_MODE") != "1":
+        pytest.skip("setup_fast_dispatch requires TT_METAL_SLOW_DISPATCH_MODE=1")
+    ttnn.enable_asynchronous_slow_dispatch(mesh_device)
+
+    core = ttnn.CoreCoord(0, 1)
+    shard_bytes = 2048
+
+    jobs: list[tuple[ttnn.Tensor, ttnn.Tensor, torch.Tensor]] = []
+    for dev_idx in range(mesh_device.get_num_devices()):
+        coord = ttnn.MeshCoordinate(0, dev_idx)
+        mem_config = _per_core_mem_config(core, shard_bytes)
+        host, expected = _arange_host(shard_bytes, start=dev_idx * 13)
+        dev = ttnn._ttnn.tensor.experimental_allocate_on_single_device(host, mesh_device, coord, mem_config)
+        jobs.append((host, dev, expected))
+
+    # All addresses must already be valid before any write happens.
+    for host, dev, _ in jobs:
+        assert dev.experimental_per_core_buffer_address(core) > 0
+
+    with ttnn.device.setup_fast_dispatch(mesh_device):
+        for host, dev, _ in jobs:
+            ttnn._ttnn.tensor.experimental_copy_host_to_single_device(host, dev, blocking=False)
+    # Exiting the FD context flushes the queue → all writes have completed.
+
+    for dev_idx, (_, dev, expected) in enumerate(jobs):
+        result = ttnn.to_torch(ttnn.from_device(dev))
+        assert torch.equal(result, expected), (
+            f"FD round-trip mismatch on device {dev_idx}: "
+            f"expected first 8={expected[0, :8].tolist()}, got first 8={result[0, :8].tolist()}"
         )

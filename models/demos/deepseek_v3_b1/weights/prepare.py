@@ -52,13 +52,17 @@ from models.demos.deepseek_v3_b1.weights.specs.overlap_configs import (
     O_PROJ_GATE_MM_RMSNORM_GAMMA_SINGLE_DEVICE_OVERLAP_SPEC,
     QAB_KVA_PROJ_SINGLE_DEVICE_OVERLAP_SPEC,
 )
-from models.demos.deepseek_v3_b1.weights.upload import UploadableMixin, eager_upload_l1_lockstep
+from models.demos.deepseek_v3_b1.weights.upload import UploadableMixin, eager_upload_l1_lockstep, get_fd_grid
 
 Q_AB_KV_A_SPEC = QAB_KVA_PROJ_SINGLE_DEVICE_OVERLAP_SPEC.fusion_group_spec()
 O_PROJ_GATE_MM_NORMS_SPEC = O_PROJ_GATE_MM_RMSNORM_GAMMA_SINGLE_DEVICE_OVERLAP_SPEC.fusion_group_spec()
 KV_B12_SPEC = KVB12_PROJ_SINGLE_DEVICE_OVERLAP_SPEC.fusion_group_spec()
 GATE_UP_SPEC = GATE_UP_PROJ_SINGLE_DEVICE_OVERLAP_SPEC.fusion_group_spec()
-from models.demos.deepseek_v3_b1.compressed_tensor import CompressedTensor, CompressedTensorAssigner
+from models.demos.deepseek_v3_b1.compressed_tensor import (
+    CompressedTensor,
+    CompressedTensorAssigner,
+    flush_pending_uploads,
+)
 from models.demos.deepseek_v3_b1.compressed_tensor.bspm_loader import load_bspm_for_layer
 from models.demos.deepseek_v3_b1.weights.transforms.attention import preprocess_kv_b12, preprocess_q_ab_kv_a
 from models.demos.deepseek_v3_b1.weights.transforms.tp4_attention import (
@@ -1354,6 +1358,7 @@ def _build_l1_compressed_tensor(
     device=None,
     mesh_mapper_config=None,
     tile_hw: int = 32,
+    defer_writes: bool = False,
 ) -> CompressedTensor:
     """Create a single per-core L1 CompressedTensor for one expert projection.
 
@@ -1404,12 +1409,14 @@ def _build_l1_compressed_tensor(
             memory_config=mem_config,
             per_core_allocation=True,
             mesh_mapper_config=mesh_mapper_config,
+            defer_writes=defer_writes,
         )
     return CompressedTensor.from_bspm(
         weight.float(),
         assignment,
         device=device,
         memory_config=mem_config,
+        defer_writes=defer_writes,
     )
 
 
@@ -1423,6 +1430,7 @@ def _build_l1_compressed_tensor_height_sharded(
     device=None,
     mesh_mapper_config=None,
     tile_hw: int = 32,
+    defer_writes: bool = False,
 ) -> CompressedTensor:
     """Per-core L1 HEIGHT_SHARDED CompressedTensor for gate/up projections.
 
@@ -1486,12 +1494,14 @@ def _build_l1_compressed_tensor_height_sharded(
             memory_config=mem_config,
             per_core_allocation=True,
             mesh_mapper_config=mesh_mapper_config,
+            defer_writes=defer_writes,
         )
     return CompressedTensor.from_bspm(
         preprocessed_weight.float(),
         assignment,
         device=device,
         memory_config=mem_config,
+        defer_writes=defer_writes,
     )
 
 
@@ -1516,6 +1526,7 @@ def _build_l1_compressed_tensor_width_sharded_shared_down(
     device=None,
     mesh_mapper_config=None,
     tile_hw: int = 32,
+    defer_writes: bool = False,
 ) -> CompressedTensor:
     """Per-core L1 WIDTH_SHARDED CompressedTensor for the down projection.
 
@@ -1573,12 +1584,14 @@ def _build_l1_compressed_tensor_width_sharded_shared_down(
             memory_config=mem_config,
             per_core_allocation=True,
             mesh_mapper_config=mesh_mapper_config,
+            defer_writes=defer_writes,
         )
     return CompressedTensor.from_bspm(
         preprocessed_weight.float(),
         assignment,
         device=device,
         memory_config=mem_config,
+        defer_writes=defer_writes,
     )
 
 
@@ -2035,6 +2048,16 @@ def prepare_compressed_sram_slots(
     use_shared_expert_gate_up = moe_tp > 1
     gate_up_cfg = GATE_UP_PROJ_SINGLE_DEVICE_OVERLAP_SPEC
 
+    # Deferred-write mode batches all per-core host→device byte transfers
+    # behind a single fast-dispatch / slow-dispatch pass *after* the trim
+    # loop, instead of doing one blocking write per (coord, core) inline.
+    # The per-core allocator addresses are still updated eagerly inside the
+    # loop (allocation is host-side bookkeeping that happens regardless of
+    # FD/SD), so the trim's ``curr_addr`` refresh keeps seeing ground truth.
+    # CompressedTensor only supports deferred writes on the multi-device
+    # per-core path, so we restrict it to ``moe_tp > 1`` (the demo path).
+    defer_writes = moe_tp > 1
+
     def _shard_for_mesh(w: torch.Tensor) -> torch.Tensor:
         """Reshape ``(K, N)`` -> ``(mesh_rows, mesh_cols, K/rows, N/cols)`` for TP8."""
         if mesh_rows == 1 and mesh_cols == 1:
@@ -2109,6 +2132,7 @@ def prepare_compressed_sram_slots(
                     assigner=assigner,
                     device=device_for_torch,
                     mesh_mapper_config=mesh_mapper_config,
+                    defer_writes=defer_writes,
                 )
             )
             up_cts.append(
@@ -2119,6 +2143,7 @@ def prepare_compressed_sram_slots(
                     assigner=assigner,
                     device=device_for_torch,
                     mesh_mapper_config=mesh_mapper_config,
+                    defer_writes=defer_writes,
                 )
             )
         else:
@@ -2132,6 +2157,7 @@ def prepare_compressed_sram_slots(
                     assignment=assignment_provider(expert_idx, 0) if assignment_provider is not None else None,
                     device=device_for_torch,
                     mesh_mapper_config=mesh_mapper_config,
+                    defer_writes=defer_writes,
                 )
             )
             up_cts.append(
@@ -2142,6 +2168,7 @@ def prepare_compressed_sram_slots(
                     assignment=assignment_provider(expert_idx, 1) if assignment_provider is not None else None,
                     device=device_for_torch,
                     mesh_mapper_config=mesh_mapper_config,
+                    defer_writes=defer_writes,
                 )
             )
 
@@ -2177,6 +2204,7 @@ def prepare_compressed_sram_slots(
                     assigner=assigner,
                     device=device_for_torch,
                     mesh_mapper_config=mesh_mapper_config,
+                    defer_writes=defer_writes,
                 )
             )
         else:
@@ -2189,6 +2217,7 @@ def prepare_compressed_sram_slots(
                     assignment=assignment_provider(expert_idx, 2) if assignment_provider is not None else None,
                     device=device_for_torch,
                     mesh_mapper_config=mesh_mapper_config,
+                    defer_writes=defer_writes,
                 )
             )
         selected_experts.append(expert_idx)
@@ -2207,13 +2236,36 @@ def prepare_compressed_sram_slots(
         )
 
     num_slots = len(selected_experts)
-    logger.info(
-        "Compressed SRAM slots for layer {} done in {:.3f}s ({} of {} slots accepted)",
-        layer_idx,
-        time.perf_counter() - t0,
-        num_slots,
-        len(requested_experts),
-    )
+    trim_elapsed = time.perf_counter() - t0
+
+    # Flush all per-core host→device byte writes that the trim loop deferred
+    # while it was busy doing per-expert allocator-state queries.  Each per-core
+    # CT sub-tensor lives on exactly one (coord, core) pair, so the FD/SD
+    # bucketing inside ``flush_pending_uploads`` is degenerate (whole-tensor FD
+    # vs whole-tensor SD based on whether the core sits in the FD grid).
+    # Skipped entirely on the single-device test path where ``defer_writes``
+    # was never enabled.
+    if defer_writes:
+        flush_t0 = time.perf_counter()
+        all_cts = [*gate_cts, *up_cts, *down_cts]
+        flush_pending_uploads(device, all_cts, get_fd_grid(device))
+        logger.info(
+            "Compressed SRAM slots for layer {} flushed in {:.3f}s " "(trim+alloc {:.3f}s, {} of {} slots accepted)",
+            layer_idx,
+            time.perf_counter() - flush_t0,
+            trim_elapsed,
+            num_slots,
+            len(requested_experts),
+        )
+    else:
+        logger.info(
+            "Compressed SRAM slots for layer {} done in {:.3f}s ({} of {} slots accepted)",
+            layer_idx,
+            trim_elapsed,
+            num_slots,
+            len(requested_experts),
+        )
+
     return SramCompressedExpertSlots(
         num_slots=num_slots,
         slot_experts=selected_experts,

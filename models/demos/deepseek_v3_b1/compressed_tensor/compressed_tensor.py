@@ -129,6 +129,95 @@ def compute_shard_page_mapping(
 
 
 # ---------------------------------------------------------------------------
+# Deferred-write finalization for per-core CompressedTensors
+# ---------------------------------------------------------------------------
+
+
+def flush_pending_uploads(
+    device: "ttnn.MeshDevice",
+    cts: "list[CompressedTensor]",
+    fd_grid: "ttnn.CoreRangeSet",
+) -> None:
+    """Flush all pending per-core writes accumulated under ``defer_writes=True``.
+
+    Splits the queued writes into a fast-dispatch bucket (cores in ``fd_grid``)
+    and a slow-dispatch bucket (cores outside it).  Each per-core CompressedTensor
+    sub-tensor lives on exactly one core, so the partition is degenerate: a job
+    goes wholly to FD if its core sits in ``fd_grid``, otherwise wholly to SD.
+    No partial-shard writes are needed.
+
+    If the device wasn't opened in async-slow-dispatch mode (``TT_METAL_SLOW_DISPATCH_MODE=1``
+    + ``enable_asynchronous_slow_dispatch(device)``), the
+    :func:`ttnn.device.setup_fast_dispatch` context cannot be entered.  In that
+    case we degrade gracefully: every queued write runs blocking through the
+    device's existing dispatch path.  Correctness is preserved; only the FD
+    throughput speed-up is lost.  The demo always sets this up via
+    ``model_pipeline.py``, so this fallback only triggers under non-standard
+    invocations (e.g. ad-hoc unit-test runs).
+
+    The host tensors backing the queued writes are kept alive through this
+    function (they are referenced from ``ct._pending_uploads`` and from the
+    local ``fd_jobs``/``sd_jobs`` lists below).  After the function returns,
+    each CT's pending list is cleared — at that point the FD context has
+    exited (so FD writes have completed via the queue's flush-on-context-exit
+    semantics) and SD writes have run blocking, so it is safe to drop host
+    references.
+
+    Args:
+        device: The mesh device the CTs live on.
+        cts: CompressedTensors to flush (each must have been built with
+            ``defer_writes=True``).
+        fd_grid: The CoreRangeSet considered "fast dispatch" — typically
+            ``upload.get_fd_grid(device)``.
+    """
+    fd_jobs: list[tuple[ttnn.Tensor, ttnn.Tensor]] = []
+    sd_jobs: list[tuple[ttnn.Tensor, ttnn.Tensor]] = []
+    for ct in cts:
+        for host_tensor, device_tensor, _coord, core in ct.pending_uploads():
+            in_fd = fd_grid.contains(core)
+            (fd_jobs if in_fd else sd_jobs).append((host_tensor, device_tensor))
+
+    if not fd_jobs and not sd_jobs:
+        return
+
+    if fd_jobs:
+        # We try to enter the fast-dispatch context.  If the device wasn't
+        # opened in slow-dispatch mode + put into async-SD, ``setup_fast_dispatch``
+        # raises (typically ``std::bad_cast`` from the underlying dispatch state
+        # cast) — in that case we degrade to blocking writes and warn.  We
+        # don't pre-check via ``is_asynchronous_slow_dispatch_enabled`` because
+        # that itself is unsafe to call before async-SD has been enabled.
+        try:
+            fd_ctx = ttnn.device.setup_fast_dispatch(device)
+            fd_ctx.__enter__()
+        except Exception as exc:
+            logger.warning(
+                "flush_pending_uploads: device not in async-slow-dispatch mode "
+                "(TT_METAL_SLOW_DISPATCH_MODE=1 + enable_asynchronous_slow_dispatch); "
+                "falling back to blocking writes for all {} FD-grid jobs (no FD speedup). "
+                "setup_fast_dispatch error: {}",
+                len(fd_jobs),
+                exc,
+            )
+            for host_tensor, device_tensor in fd_jobs:
+                ttnn._ttnn.tensor.experimental_copy_host_to_single_device(host_tensor, device_tensor, blocking=True)
+        else:
+            try:
+                for host_tensor, device_tensor in fd_jobs:
+                    ttnn._ttnn.tensor.experimental_copy_host_to_single_device(
+                        host_tensor, device_tensor, blocking=False
+                    )
+            finally:
+                fd_ctx.__exit__(None, None, None)
+
+    for host_tensor, device_tensor in sd_jobs:
+        ttnn._ttnn.tensor.experimental_copy_host_to_single_device(host_tensor, device_tensor, blocking=True)
+
+    for ct in cts:
+        ct.clear_pending_uploads()
+
+
+# ---------------------------------------------------------------------------
 # CompressedTensor
 # ---------------------------------------------------------------------------
 
@@ -182,6 +271,7 @@ class CompressedTensor:
         min_shard_bytes: int = 0,
         per_core_allocation: bool = False,
         mesh_mapper_config=None,
+        defer_writes: bool = False,
     ) -> None:
         assert (
             memory_config is not None and memory_config.is_sharded()
@@ -209,6 +299,18 @@ class CompressedTensor:
         self._per_core_allocation = per_core_allocation
         self._min_shard_bytes = min_shard_bytes
         self._memory_config = memory_config
+
+        # --- Deferred-write state (per-core allocation only) ---
+        # When ``defer_writes=True``, the per-core packing path allocates each
+        # (coord, core) device buffer eagerly via ``experimental_allocate_on_single_device``
+        # but defers the host→device data copy.  Pending writes accumulate in
+        # ``_pending_uploads`` as (host_tensor, device_tensor, coord, core) tuples
+        # for the caller to flush through a fast-dispatch context.  Allocation
+        # alone updates the per-core L1 allocator's lowest occupied address, so
+        # callers that depend on real allocator state (e.g. SRAM hot expert
+        # boundary trim) keep working unchanged.
+        self._defer_writes = defer_writes
+        self._pending_uploads: list[tuple[ttnn.Tensor, ttnn.Tensor, ttnn.MeshCoordinate, ttnn.CoreCoord]] = []
 
         # --- Multi-device state ---
         self._num_devices = 1
@@ -250,6 +352,7 @@ class CompressedTensor:
         quantize_fn=ttnn_quantize_fn,
         per_core_allocation: bool = False,
         mesh_mapper_config=None,
+        defer_writes: bool = False,
     ) -> CompressedTensor:
         """Convenience: run assignment then pack in one step."""
         result = assigner.assign(tensor, quantize_fn)
@@ -261,6 +364,7 @@ class CompressedTensor:
             assignment_memory_config=assignment_memory_config,
             per_core_allocation=per_core_allocation,
             mesh_mapper_config=mesh_mapper_config,
+            defer_writes=defer_writes,
         )
 
     @classmethod
@@ -273,6 +377,7 @@ class CompressedTensor:
         assignment_memory_config=None,
         tile_hw: int = DEFAULT_TILE_HW,
         min_shard_bytes: int = 0,
+        defer_writes: bool = False,
     ) -> CompressedTensor:
         """Create CompressedTensor from a pre-computed BSPM assignment.
 
@@ -286,6 +391,7 @@ class CompressedTensor:
             assignment_memory_config=assignment_memory_config,
             tile_hw=tile_hw,
             min_shard_bytes=min_shard_bytes,
+            defer_writes=defer_writes,
         )
 
     def to_torch(self) -> torch.Tensor:
@@ -483,6 +589,47 @@ class CompressedTensor:
     # Packing (top-level)
     # ==================================================================
 
+    def _upload_or_defer(
+        self,
+        host_tensor: "ttnn.Tensor",
+        device,
+        coord: "ttnn.MeshCoordinate",
+        core_mem_config: "ttnn.MemoryConfig",
+        core: "ttnn.CoreCoord",
+    ) -> "ttnn.Tensor":
+        """Allocate a per-coord per-core device tensor; optionally defer the data write.
+
+        When ``self._defer_writes`` is True, allocates the device tensor (which
+        immediately reserves L1 in the per-core allocator) and stashes the host
+        tensor + device tensor + coord + core in ``self._pending_uploads`` for the
+        caller to flush through a fast-dispatch context.  Otherwise behaves as the
+        legacy path: blocking allocate + write via ``experimental_to_single_device``.
+        """
+        if self._defer_writes:
+            dev = ttnn._ttnn.tensor.experimental_allocate_on_single_device(host_tensor, device, coord, core_mem_config)
+            self._pending_uploads.append((host_tensor, dev, coord, core))
+            return dev
+        return ttnn._ttnn.tensor.experimental_to_single_device(host_tensor, device, coord, core_mem_config)
+
+    def pending_uploads(
+        self,
+    ) -> list[tuple["ttnn.Tensor", "ttnn.Tensor", "ttnn.MeshCoordinate", "ttnn.CoreCoord"]]:
+        """Return the list of pending (host, device, coord, core) writes accumulated under
+        ``defer_writes=True``.  The returned tuples reference the same host tensors that
+        must be kept alive until the writes drain.
+        """
+        return list(self._pending_uploads)
+
+    def clear_pending_uploads(self) -> None:
+        """Drop the host-tensor references held by pending writes.
+
+        Must only be called after the queued writes have actually drained
+        (e.g. after a blocking SD pass or after the FD context exits and any
+        required synchronization has happened).  Clearing earlier risks
+        freeing host bytes that fast dispatch is still streaming.
+        """
+        self._pending_uploads.clear()
+
     def _pack_data_and_assignment(
         self, tensor, memory_config, assignment_memory_config, device, per_core_allocation, mesh_mapper_config
     ):
@@ -495,6 +642,12 @@ class CompressedTensor:
         num_devices = device.get_num_devices() if mesh_mapper_config is not None and device is not None else 1
         self._num_devices = num_devices
         self._mesh_shape = device.shape
+
+        # Deferred-write mode is only wired through the multi-device per-core
+        # path (the SRAM hot expert use case).  Reject it elsewhere so silent
+        # mismatches don't leak through.
+        if self._defer_writes and not (num_devices > 1 and per_core_allocation):
+            raise NotImplementedError("defer_writes=True is only supported for multi-device per-core packing")
 
         if num_devices > 1:
             self._pack_multi_device(tensor, memory_config, assignment_memory_config, device, per_core_allocation)
@@ -899,9 +1052,7 @@ class CompressedTensor:
                 )
                 core_mem_config.experimental_set_per_core_allocation(True)
                 host_tensor = ttnn.from_torch(core_torch, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)
-                per_core[(core.x, core.y)] = ttnn._ttnn.tensor.experimental_to_single_device(
-                    host_tensor, device, coord, core_mem_config
-                )
+                per_core[(core.x, core.y)] = self._upload_or_defer(host_tensor, device, coord, core_mem_config, core)
 
             self._multi_device_data_per_core[coord] = per_core
 
@@ -941,8 +1092,8 @@ class CompressedTensor:
                     )
                     core_mem_config.experimental_set_per_core_allocation(True)
                     host_tensor = ttnn.from_torch(core_torch, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)
-                    assign_per_core[(core.x, core.y)] = ttnn._ttnn.tensor.experimental_to_single_device(
-                        host_tensor, device, coord, core_mem_config
+                    assign_per_core[(core.x, core.y)] = self._upload_or_defer(
+                        host_tensor, device, coord, core_mem_config, core
                     )
 
                 self._multi_device_assignment_per_core[coord] = assign_per_core

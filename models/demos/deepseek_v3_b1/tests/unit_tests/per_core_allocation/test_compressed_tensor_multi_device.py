@@ -10,8 +10,13 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_b1.compressed_tensor import CompressedTensor, CompressedTensorAssigner
+from models.demos.deepseek_v3_b1.compressed_tensor import (
+    CompressedTensor,
+    CompressedTensorAssigner,
+    flush_pending_uploads,
+)
 from models.demos.deepseek_v3_b1.compressed_tensor.metrics import metric_value
+from models.demos.deepseek_v3_b1.weights.upload import get_fd_grid
 
 
 def _print_per_device_per_core_addresses(ct):
@@ -741,3 +746,161 @@ def test_compressed_per_core_cb_no_collision_on_disjoint_cores(mesh_device):
     b_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(2, 0), ttnn.CoreCoord(3, 0))])
     err = _try_compressed_per_core_collision(mesh_device, a_grid, b_grid)
     assert err is None, f"Expected no error on disjoint cores, but got: {err}"
+
+
+# ---------------------------------------------------------------------------
+# Deferred-write per-core upload tests
+# ---------------------------------------------------------------------------
+
+
+def _require_async_sd(mesh_device) -> None:
+    """Enable async-slow-dispatch on ``mesh_device``, or skip the test.
+
+    Deferred-write tests exercise the fast-dispatch upload path inside
+    :func:`flush_pending_uploads`; that path is only available when the device
+    was opened in slow-dispatch mode (``TT_METAL_SLOW_DISPATCH_MODE=1``).
+    Without it, ``flush_pending_uploads`` gracefully degrades to blocking
+    writes — semantically still correct, but no longer testing the FD path.
+    Skipping in that environment keeps the CI signal honest.
+    """
+    import os
+
+    if os.environ.get("TT_METAL_SLOW_DISPATCH_MODE") != "1":
+        pytest.skip("deferred-write FD path requires TT_METAL_SLOW_DISPATCH_MODE=1")
+    ttnn.enable_asynchronous_slow_dispatch(mesh_device)
+
+
+def _build_per_core_ct(mesh_device, *, defer_writes: bool, seed: int = 42) -> tuple[CompressedTensor, torch.Tensor]:
+    """Construct the same per-core multi-device CT used by
+    ``test_per_core_round_trip_height_sharded`` but parametrized on ``defer_writes``.
+    Returns ``(ct, source_tensor)`` for downstream assertions.
+    """
+    num_devices = mesh_device.get_num_devices()
+    torch.manual_seed(seed)
+    x = torch.randn(64 * num_devices, 128)
+    assigner = CompressedTensorAssigner(metric="pcc", threshold=0.993, formats=["bfp8", "bfp4"])
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+    data_mem = _make_sharded_mem_config((64, 128), ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, grid)
+    ct = CompressedTensor.from_torch(
+        x,
+        assigner,
+        device=mesh_device,
+        memory_config=data_mem,
+        per_core_allocation=True,
+        mesh_mapper_config=ttnn.MeshMapperConfig([ttnn.PlacementShard(0)]),
+        defer_writes=defer_writes,
+    )
+    return ct, x
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 2)], indirect=True)
+def test_per_core_deferred_round_trip_height_sharded(mesh_device):
+    """Deferred-write per-core CT must round-trip identically to the immediate path.
+
+    Validates the full pipeline: defer_writes=True → addresses are valid before
+    flush → flush_pending_uploads drains the queue → to_torch() recovers the
+    source within the same PCC bound as test_per_core_round_trip_height_sharded.
+    """
+    _require_async_sd(mesh_device)
+    ct, x = _build_per_core_ct(mesh_device, defer_writes=True)
+
+    # Pending list must be non-empty and addresses must already be valid
+    # (allocation happens eagerly inside __init__; only the data write is deferred).
+    pending = ct.pending_uploads()
+    assert len(pending) > 0, "deferred mode produced no pending uploads"
+    for _host, dev, _coord, core in pending:
+        assert (
+            dev.experimental_per_core_buffer_address(core) > 0
+        ), f"core ({core.x},{core.y}): per-core address invalid before flush"
+
+    flush_pending_uploads(mesh_device, [ct], get_fd_grid(mesh_device))
+
+    # Flush must clear the pending list (host references can be GC'd).
+    assert ct.pending_uploads() == [], "flush_pending_uploads did not clear the pending list"
+
+    recovered = ct.to_torch()
+    assert recovered.shape == x.shape, f"shape mismatch: {recovered.shape} != {x.shape}"
+    pcc = metric_value(x.numpy(), recovered.numpy(), "pcc")
+    assert pcc > 0.98, f"deferred-write PCC {pcc:.6f} unexpectedly low"
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 2)], indirect=True)
+def test_per_core_deferred_addresses_match_immediate(mesh_device):
+    """Per-core L1 addresses must be allocator-equivalent across defer_writes={False,True}.
+
+    The trim loop in prepare_compressed_sram_slots relies on real allocator
+    addresses to drive its accept/reject decision; if deferred mode produced
+    different addresses the trim invariant would silently break.
+    """
+    _require_async_sd(mesh_device)
+    ct_immediate, _ = _build_per_core_ct(mesh_device, defer_writes=False)
+    addrs_immediate = {
+        (coord, cx, cy): ct_immediate.get_data_l1_address_per_core(ttnn.CoreCoord(cx, cy), device_coord=coord)
+        for coord, per_core in ct_immediate._multi_device_data_per_core.items()
+        for (cx, cy) in per_core
+    }
+    ct_immediate = None  # release before building the second tensor
+
+    ct_deferred, _ = _build_per_core_ct(mesh_device, defer_writes=True)
+    flush_pending_uploads(mesh_device, [ct_deferred], get_fd_grid(mesh_device))
+    addrs_deferred = {
+        (coord, cx, cy): ct_deferred.get_data_l1_address_per_core(ttnn.CoreCoord(cx, cy), device_coord=coord)
+        for coord, per_core in ct_deferred._multi_device_data_per_core.items()
+        for (cx, cy) in per_core
+    }
+
+    assert addrs_deferred.keys() == addrs_immediate.keys(), (
+        f"deferred mode populated a different set of per-core slots: "
+        f"only-immediate={addrs_immediate.keys() - addrs_deferred.keys()}, "
+        f"only-deferred={addrs_deferred.keys() - addrs_immediate.keys()}"
+    )
+    mismatches = {
+        k: (addrs_immediate[k], addrs_deferred[k]) for k in addrs_immediate if addrs_immediate[k] != addrs_deferred[k]
+    }
+    assert not mismatches, f"per-core addresses diverged between immediate and deferred mode: {mismatches}"
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 2)], indirect=True)
+def test_per_core_deferred_data_matches_immediate(mesh_device):
+    """Bytes recovered after deferred flush must match bytes recovered from the immediate path."""
+    _require_async_sd(mesh_device)
+    ct_immediate, x = _build_per_core_ct(mesh_device, defer_writes=False, seed=99)
+    immediate_bytes = ct_immediate.to_torch()
+    ct_immediate = None
+
+    ct_deferred, _ = _build_per_core_ct(mesh_device, defer_writes=True, seed=99)
+    flush_pending_uploads(mesh_device, [ct_deferred], get_fd_grid(mesh_device))
+    deferred_bytes = ct_deferred.to_torch()
+
+    assert deferred_bytes.shape == immediate_bytes.shape
+    # Both paths run identical packing + identical assigner, so byte equality is the right bar.
+    assert torch.equal(deferred_bytes, immediate_bytes), (
+        f"deferred-write bytes diverge from immediate path. "
+        f"max abs diff={float((deferred_bytes - immediate_bytes).abs().max()):.6f}"
+    )
+    # Sanity: both still match the source within the expected PCC bound.
+    pcc = metric_value(x.numpy(), deferred_bytes.numpy(), "pcc")
+    assert pcc > 0.98, f"deferred PCC {pcc:.6f} unexpectedly low"
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 2)], indirect=True)
+def test_defer_writes_rejected_on_lockstep_path(mesh_device):
+    """defer_writes=True with per_core_allocation=False must raise NotImplementedError —
+    deferred mode is only wired through the multi-device per-core path today."""
+    num_devices = mesh_device.get_num_devices()
+    torch.manual_seed(0)
+    x = torch.randn(64 * num_devices, 128)
+    assigner = CompressedTensorAssigner(metric="pcc", threshold=0.993, formats=["bfp8", "bfp4"])
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+    data_mem = _make_sharded_mem_config((64, 128), ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, grid)
+
+    with pytest.raises(NotImplementedError, match="multi-device per-core"):
+        CompressedTensor.from_torch(
+            x,
+            assigner,
+            device=mesh_device,
+            memory_config=data_mem,
+            per_core_allocation=False,
+            mesh_mapper_config=ttnn.MeshMapperConfig([ttnn.PlacementShard(0)]),
+            defer_writes=True,
+        )

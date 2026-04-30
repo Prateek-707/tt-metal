@@ -3,7 +3,7 @@
 
 from .assigner import CompressedTensorAssigner, CompressedTensorResult
 from .compact_io import bfp4_tile_byte_count, compact_tile_byte_count, pack_compact_tiles, unpack_compact_tiles
-from .compressed_tensor import CompressedTensor, compute_shard_page_mapping
+from .compressed_tensor import CompressedTensor, compute_shard_page_mapping, flush_pending_uploads
 from .tile_utils import (
     DEFAULT_TILE_HW,
     COMPRESSED_FORMATS,
@@ -24,6 +24,7 @@ __all__ = [
     "bfp_tile_packed_size",
     "DEFAULT_TILE_HW",
     "compute_shard_page_mapping",
+    "flush_pending_uploads",
     "bfp4_tile_byte_count",
     "compact_tile_byte_count",
     "pack_compact_tiles",
