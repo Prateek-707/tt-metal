@@ -129,7 +129,7 @@ jobs:
 
       - name: Run examples
         id: test
-        timeout-minutes: 30
+        timeout-minutes: 15
         env:
           TT_METAL_HOME: /usr/libexec/tt-metalium # TODO: Need to get away from env vars!
           TT_METAL_WATCHER: 5
@@ -140,10 +140,6 @@ jobs:
           set -euo pipefail
 
           ASAN_BUILD="${{ inputs.build-type == 'ASan' && 'true' || 'false' }}"
-
-          # Per-example timeout in seconds.  ASan+UBSan builds are ~5-10x slower
-          # than Release; 120s is generous for any single SDK example.
-          EXAMPLE_TIMEOUT=120
 
           # Examples with known ASan issues that are skipped until fixed upstream.
           # Each entry is an example directory basename (space-separated).
@@ -214,16 +210,9 @@ jobs:
               # immediate abort.  LD_LIBRARY_PATH (set in the env step) is
               # enough for the dynamic linker to find the UBSan/LSan .so files
               # that the installed tt-metal shared libraries depend on.
-              #
-              # Wrap each example with `timeout` to prevent a single hung
-              # example (e.g. matmul under ASan) from consuming the entire
-              # job timeout.
               rc=0
-              timeout "${EXAMPLE_TIMEOUT}" "$exe" || rc=$?
-              if [ $rc -eq 124 ]; then
-                echo "::error::${exe_basename} timed out after ${EXAMPLE_TIMEOUT}s"
-                FAILED_EXAMPLES="${FAILED_EXAMPLES} ${exe_basename}(timeout)"
-              elif [ $rc -ne 0 ]; then
+              "$exe" || rc=$?
+              if [ $rc -ne 0 ]; then
                 echo "::error::${exe_basename} failed with exit code $rc"
                 FAILED_EXAMPLES="${FAILED_EXAMPLES} ${exe_basename}(rc=$rc)"
               fi
