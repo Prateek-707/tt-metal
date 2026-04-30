@@ -37,6 +37,7 @@ bool is_uniform_write(const HostTensor& host_tensor, const distributed::MeshDevi
 }
 
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 constexpr size_t k_pin_write_threshold_bytes = 32 * 1024 * 1024;
 
@@ -48,7 +49,10 @@ bool should_use_pinned_write_path(distributed::MeshDevice& mesh_device, size_t s
     return params.max_pins > 0 && params.can_map_to_noc;
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
+
 }  // namespace
+
 
 // ======================================================================================
 //                                Uniform Data movement APIs
@@ -164,7 +168,7 @@ void enqueue_write_tensor(distributed::MeshCommandQueue& cq, const HostTensor& h
         }
     }
 
-    const bool use_pinned = should_use_pinned_write_path(*cq.device(), total_size);
+    const bool use_pinned = CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*cq.device(), total_size);
 
     if (use_pinned) {
         auto* mesh_device = mesh_buffer->device();
@@ -340,7 +344,7 @@ void h2d_as_replicate_tensor_on_1x1_mesh(
     auto mesh_buffer = device_tensor.mesh_buffer_invariant_breaking();
     auto* mesh_device = mesh_buffer->device();
 
-    const bool use_pinned = should_use_pinned_write_path(*mesh_device, data_to_write.size());
+    const bool use_pinned = ::tt::tt_metal::CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*mesh_device, data_to_write.size());
 
     if (use_pinned) {
         auto full_range = distributed::MeshCoordinateRangeSet(distributed::MeshCoordinateRange(mesh_device->shape()));
@@ -407,7 +411,7 @@ std::vector<distributed::MeshCoordinate> enqueue_write_tensor(
         }
     }
 
-    const bool use_pinned = should_use_pinned_write_path(*cq.device(), total_size);
+    const bool use_pinned =  ::tt::tt_metal::CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*cq.device(), total_size);
 
     if (use_pinned) {
         auto* mesh_device = mesh_buffer->device();
