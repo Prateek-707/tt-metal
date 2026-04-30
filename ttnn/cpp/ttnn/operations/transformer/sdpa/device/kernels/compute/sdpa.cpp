@@ -117,7 +117,19 @@ void kernel_main() {
         // Wait once for identity scale; v2 removes per-call waits inside reduce_c_row_group
         cb_wait_front(cb_identity_scale_in, 1);
 
+        // Causal lightweight-mask context: writer pre-generates [neginf(0), causal_diag(1)] tiles
+        // and leaves them permanently fronted. Single-chip causal uses no other partial/padding tiles.
+        LightweightMaskContext lw_mask;
+        if constexpr (is_causal) {
+            lw_mask.is_causal = true;
+            lw_mask.neginf_tile_idx = 0;
+            lw_mask.causal_diag_tile_idx = 1;
+            cb_wait_front(cb_mask_in, 2);
+        }
+
         for (uint32_t phase = 0; phase < num_phases; ++phase) {
+            const uint32_t phase_chunked_offset =
+                (phase == 0) ? chunked_q_chunk_offset_phase_1 : chunked_q_chunk_offset_phase_2;
             for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
                 for (uint32_t nq = local_nh_start; nq < local_nh_end; ++nq) {
                     sdpa_standard_v2<
@@ -142,7 +154,8 @@ void kernel_main() {
                         cb_recip_scratch,
                         cb_out,  // normalized output goes directly to output CB
                         cb_mask_in,
-                        uniform_dataformat>(
+                        uniform_dataformat,
+                        is_causal>(
                         q_chunks_per_core,
                         k_num_chunks,
                         cb_out_im_A,
@@ -150,7 +163,11 @@ void kernel_main() {
                         cb_max_A,
                         cb_max_B,
                         cb_sum_A,
-                        cb_sum_B);
+                        cb_sum_B,
+                        local_q_start,
+                        phase_chunked_offset,
+                        lw_mask,
+                        q_num_chunks);
                 }
             }
         }

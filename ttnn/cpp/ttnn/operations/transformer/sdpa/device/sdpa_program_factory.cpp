@@ -77,7 +77,6 @@ bool can_use_streaming_compute(
     bool use_provided_mask,
     bool use_attention_sink,
     const std::optional<uint32_t>& sliding_window_size,
-    bool is_chunked,
     bool fp32_dest_acc_en,
     uint32_t qk_out_subblock_h,
     uint32_t Sk_chunk_t,
@@ -85,10 +84,16 @@ bool can_use_streaming_compute(
     uint32_t padded_Sk,
     uint32_t Sk,
     uint32_t Sq_chunk_t) {
-    if (is_causal || use_provided_mask || use_attention_sink) {
+    if (use_provided_mask || use_attention_sink) {
         return false;
     }
-    if (sliding_window_size.value_or(0) != 0 || is_chunked || fp32_dest_acc_en) {
+    if (sliding_window_size.value_or(0) != 0 || fp32_dest_acc_en) {
+        return false;
+    }
+    // Causal streaming requires the per-row diagonal stamp on the diag-crossing K-chunk.
+    // That stamp uses tile-granularity mask tiles, so partial-tile K-end padding (Sk%TILE != 0)
+    // is incompatible with the lightweight causal path. (Tile-aligned padded_Sk is fine.)
+    if (is_causal && (padded_Sk != Sk) && (Sk % TILE_HEIGHT != 0)) {
         return false;
     }
     if (qk_out_subblock_h > 2 || Sk_chunk_t % (dst_size / qk_out_subblock_h) != 0) {
@@ -391,7 +396,6 @@ SDPAProgramFactory::cached_program_t SDPAProgramFactory::create(
         use_provided_mask,
         use_attention_sink,
         sliding_window_size,
-        is_chunked,
         fp32_dest_acc_en,
         qk_out_subblock_h,
         Sk_chunk_t,
