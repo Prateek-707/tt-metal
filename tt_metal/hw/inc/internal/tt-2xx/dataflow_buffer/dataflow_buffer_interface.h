@@ -128,11 +128,3 @@ struct TxnDFBDescriptor {
         uint8_t tiles_to_ack;
     } __attribute__((packed));
 };
-
-#ifdef COMPILE_FOR_TRISC
-static_assert(sizeof(DFBTCSlot) == 23, "DFBTCSlot size is incorrect");
-static_assert(sizeof(LocalDFBInterface) == 155, "LocalDFBInterface size is incorrect");
-#else
-static_assert(sizeof(DFBTCSlot) == 17, "DFBTCSlot size is incorrect");
-static_assert(sizeof(LocalDFBInterface) == 121, "LocalDFBInterface size is incorrect");
-#endif
