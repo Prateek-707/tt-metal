@@ -12,6 +12,7 @@
 #include "reduce_op_single_core_hw_program_factory.hpp"
 #include "reduce_op_multi_core_h_program_factory.hpp"
 #include "reduce_op_multi_core_w_program_factory.hpp"
+#include "reduce_op_multi_core_w_rm_program_factory.hpp"
 #include "ttnn/types.hpp"
 
 namespace ttnn::prim {
@@ -22,8 +23,11 @@ struct ReduceDeviceOperation {
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    using program_factory_t =
-        std::variant<ReduceSingleCoreHwProgramFactory, ReduceMultiCoreHProgramFactory, ReduceMultiCoreWProgramFactory>;
+    using program_factory_t = std::variant<
+        ReduceSingleCoreHwProgramFactory,
+        ReduceMultiCoreHProgramFactory,
+        ReduceMultiCoreWProgramFactory,
+        ReduceMultiCoreWRmProgramFactory>;
 
     static program_factory_t select_program_factory(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
@@ -51,6 +55,7 @@ ttnn::Tensor reduce(
     const ttnn::DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<CoreRangeSet>& sub_core_grids,
     bool negate = false,
-    float post_mul_scaler = 1.0f);
+    float post_mul_scaler = 1.0f,
+    bool row_major_w_dense_path = false);
 
 }  // namespace ttnn::prim
