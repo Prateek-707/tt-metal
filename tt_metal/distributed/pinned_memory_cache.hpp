@@ -91,6 +91,11 @@ public:
      */
     void release_for_device(distributed::MeshDevice& mesh_device);
 
+    /**
+     * @brief Return the number of entries currently held in the cache.
+     */
+    size_t num_entries() const;
+
 private:
     PinnedMemoryCache() = default;
 
@@ -127,7 +132,7 @@ private:
     // which would prevent the kernel driver from accepting a new pin.
     bool has_conflicting_entry(const void* host_addr, const std::set<int>& target_mmio_ids) const;
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::list<CacheEntry> lru_entries_;  // front = oldest (LRU candidate)
     std::unordered_multimap<const void*, std::list<CacheEntry>::iterator> address_map_;
     size_t current_size_bytes_ = 0;

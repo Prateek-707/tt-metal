@@ -22,6 +22,11 @@ PinnedMemoryCache& PinnedMemoryCache::instance() {
     return cache;
 }
 
+size_t PinnedMemoryCache::num_entries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lru_entries_.size();
+}
+
 std::set<ChipId> PinnedMemoryCache::compute_device_ids(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRangeSet& coordinate_range_set) {
     const auto& view = mesh_device.get_view();

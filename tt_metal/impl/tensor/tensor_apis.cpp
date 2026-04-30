@@ -139,8 +139,7 @@ void enqueue_read_tensor(
     dst_distributed_host_buffer.apply(
         [](HostBuffer& shard) { experimental::HostBufferSetPinnedMemory(shard, nullptr); });
 
-    host_tensor = HostTensor(
-        std::move(dst_distributed_host_buffer), device_tensor.tensor_spec(), device_tensor.tensor_topology());
+    host_tensor = HostTensor(host_tensor, device_tensor.tensor_spec(), device_tensor.tensor_topology());
 }
 
 void enqueue_write_tensor(distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor) {
