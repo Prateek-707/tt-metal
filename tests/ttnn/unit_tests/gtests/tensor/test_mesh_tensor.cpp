@@ -592,8 +592,7 @@ namespace tensor_impl = tt::tt_metal::tensor_impl;
 constexpr int kPinnedMemoryTestAlignment = 64;
 constexpr size_t kPinnedWriteThresholdBytesForTest = 32 * 1024 * 1024;
 
-using AlignedUInt32Vector =
-    std::vector<uint32_t, tt::stl::aligned_allocator<uint32_t, kPinnedMemoryTestAlignment>>;
+using AlignedUInt32Vector = std::vector<uint32_t, tt::stl::aligned_allocator<uint32_t, kPinnedMemoryTestAlignment>>;
 
 HostBuffer make_aligned_host_buffer(size_t num_words, uint32_t fill) {
     auto data = std::make_shared<AlignedUInt32Vector>(num_words, fill);
@@ -617,9 +616,7 @@ class ScopedPinnedMemoryCacheRelease {
 public:
     explicit ScopedPinnedMemoryCacheRelease(const DistributedHostBuffer& buffer) : buffer_(&buffer) {}
 
-    ~ScopedPinnedMemoryCacheRelease() {
-        tt::tt_metal::experimental::PinnedMemoryCache::instance().release(*buffer_);
-    }
+    ~ScopedPinnedMemoryCacheRelease() { tt::tt_metal::experimental::PinnedMemoryCache::instance().release(*buffer_); }
 
     ScopedPinnedMemoryCacheRelease(const ScopedPinnedMemoryCacheRelease&) = delete;
     ScopedPinnedMemoryCacheRelease& operator=(const ScopedPinnedMemoryCacheRelease&) = delete;

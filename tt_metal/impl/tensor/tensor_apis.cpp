@@ -53,7 +53,6 @@ bool should_use_pinned_write_path(distributed::MeshDevice& mesh_device, size_t s
 
 }  // namespace
 
-
 // ======================================================================================
 //                                Uniform Data movement APIs
 // ======================================================================================
@@ -343,7 +342,8 @@ void h2d_as_replicate_tensor_on_1x1_mesh(
     auto mesh_buffer = device_tensor.mesh_buffer_invariant_breaking();
     auto* mesh_device = mesh_buffer->device();
 
-    const bool use_pinned = ::tt::tt_metal::CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*mesh_device, data_to_write.size());
+    const bool use_pinned =
+        ::tt::tt_metal::CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*mesh_device, data_to_write.size());
 
     if (use_pinned) {
         auto full_range = distributed::MeshCoordinateRangeSet(distributed::MeshCoordinateRange(mesh_device->shape()));
@@ -410,7 +410,8 @@ std::vector<distributed::MeshCoordinate> enqueue_write_tensor(
         }
     }
 
-    const bool use_pinned =  ::tt::tt_metal::CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*cq.device(), total_size);
+    const bool use_pinned =
+        ::tt::tt_metal::CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*cq.device(), total_size);
 
     if (use_pinned) {
         auto* mesh_device = mesh_buffer->device();
