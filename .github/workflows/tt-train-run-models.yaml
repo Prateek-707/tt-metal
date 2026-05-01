@@ -48,6 +48,7 @@ on:
         required: false
         type: string
         default: ""
+  push: -- Trigger workflow to show up
 
 
 jobs:
