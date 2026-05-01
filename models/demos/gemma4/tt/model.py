@@ -527,12 +527,15 @@ class Gemma4Model:
         else:
             logits = hidden_states
 
-        # Softcapping: tanh(logits / cap) * cap — element-wise, works on sharded vocab
+        # Softcapping: tanh(logits / cap) * cap — element-wise, works on sharded vocab.
+        # ttnn.mul/ttnn.tanh return new tensors (not in-place), so capture the
+        # results — dropping them silently no-ops the cap and lets logits go
+        # well past ±30, which tanks PCC against the HF reference (which caps).
         if self.final_logit_softcapping and self.final_logit_softcapping > 0:
             cap = self.final_logit_softcapping
-            ttnn.mul(logits, 1.0 / cap)
-            ttnn.tanh(logits)
-            ttnn.mul(logits, cap)
+            logits = ttnn.mul(logits, 1.0 / cap)
+            logits = ttnn.tanh(logits)
+            logits = ttnn.mul(logits, cap)
 
         # All-gather sharded vocab dim back to full vocab.
         # Skip when on-device sampling is active (decode) — sampling handles distributed top-k.
