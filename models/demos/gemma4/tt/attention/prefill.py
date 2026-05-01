@@ -93,18 +93,18 @@ def prefill_forward(
 
     # 6. SDPA (causal prefill, scale=1.0)
     # Explicit SDPA program/compute configs are required for correctness at
-    # long seqs: with program_config=None the op picks chunk sizes that don't
-    # divide cleanly into seq_len>=1024, dropping PCC well below threshold.
-    # Chunk-size schedule mirrors tt_transformers
-    # (get_attn_sdpa_prefill_program_config): 64 below 2k, 256 at/above 2k.
-    # fp32_dest_acc_en stabilises softmax over long Q chunks.
+    # long seqs: with program_config=None the op picks defaults that drop PCC
+    # below threshold once seq >= 1024 (e.g. seq=4096 layer 0 dropped to 0.42).
+    # tt_transformers uses 64/256 chunks but typecasts Q to bf8 first; we keep
+    # bf16 inputs, so use chunk=128 to stay under the 1.5 MB per-core L1 budget
+    # — at 256 chunks, head_dim=512 (global) and even head_dim=256 (sliding)
+    # blow the static-CB allocation. fp32_dest_acc_en stabilises softmax over
+    # long Q chunks without affecting L1 (dest reg is HW, not CB).
     sliding_window = config.sliding_window if config.is_sliding else None
-    seq_len = tt_q.shape[2]
-    chunk_size = 256 if seq_len >= 2048 else 64
     sdpa_program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
-        q_chunk_size=chunk_size,
-        k_chunk_size=chunk_size,
+        q_chunk_size=128,
+        k_chunk_size=128,
         exp_approx_mode=False,
     )
     sdpa_compute_kernel_cfg = ttnn.WormholeComputeKernelConfig(
