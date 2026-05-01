@@ -17,8 +17,14 @@ public:
     HostTensorImpl& operator=(HostTensorImpl&& other) noexcept = default;
     ~HostTensorImpl() = default;
 
+    // Two step construction for HostTensor,
+    // for transiet purpose.
+    HostTensorImpl(HostTensorImpl&& other, TensorSpec spec, TensorTopology topology) :
+        buffer_(std::move(other.buffer_)), spec_(std::move(spec)), topology_(std::move(topology)) {}
+
     const DistributedHostBuffer& buffer() const& { return buffer_; }
     DistributedHostBuffer& buffer() & { return buffer_; }
+    DistributedHostBuffer buffer() const&& { return buffer_; }
     const TensorSpec& spec() const { return spec_; }
     const TensorTopology& topology() const { return topology_; }
     void update_topology(TensorTopology topology) { topology_ = std::move(topology); }
@@ -52,8 +58,7 @@ HostTensor::HostTensor(HostBuffer buffer, TensorSpec spec, TensorTopology topolo
 
 HostTensor::HostTensor(HostTensor&& other, TensorSpec spec, TensorTopology topology) {
     TT_FATAL(other.impl != nullptr, "Cannot move from a default-constructed or moved-from HostTensor.");
-    impl = std::make_unique<HostTensorImpl>(std::move(other.impl->buffer()), std::move(spec), std::move(topology));
-    other.impl.reset();
+    impl = std::make_unique<HostTensorImpl>(std::move(*other.impl), std::move(spec), std::move(topology));
 }
 
 HostTensor::HostTensor(const HostTensor& other) :
