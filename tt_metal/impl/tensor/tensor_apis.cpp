@@ -138,9 +138,6 @@ void enqueue_read_tensor(
 
     cq.enqueue_read(mesh_buffer, dst_distributed_host_buffer, /*shards=*/std::nullopt, blocking);
 
-    // Clear transient PinnedMemory references; the cache holds them long-term.
-    dst_distributed_host_buffer.apply(
-        [](HostBuffer& shard) { experimental::HostBufferSetPinnedMemory(shard, nullptr); });
     host_tensor.update_tensor_topology(device_tensor.tensor_topology());
 }
 
