@@ -124,13 +124,18 @@ class Gemma4DecoderLayer:
         )
 
         # Shared/dense MLP (HF key: "mlp")
+        # Force bfloat8_b for the dense-MLP weights regardless of the model-wide
+        # `dtype`. On Gemma4-31B at 1x2 the bf16 dense-MLP weights push prefill
+        # over the per-bank DRAM budget (the all_gather alloc fails with ~7 MB
+        # free per bank); halving these weights reclaims ~17 MB / layer / chip
+        # without touching attention or the routed-experts dtype.
         self.shared_mlp = SharedMLP(
             mesh_device=mesh_device,
             hf_config=hf_config,
             state_dict=substate(layer_state, "mlp") if layer_state else {},
             mesh_config=mesh_config,
             ccl_manager=ccl_manager,
-            dtype=dtype,
+            dtype=ttnn.bfloat8_b,
             tensor_cache_path=f"{tensor_cache_path}/layer_{layer_idx}/mlp" if tensor_cache_path else None,
         )
 
