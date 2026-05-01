@@ -100,8 +100,7 @@ HostBuffer::HostBuffer(const std::vector<T>& data) :
 template <typename T>
 HostBuffer::HostBuffer(ttsl::Span<T> borrowed_data, MemoryPin pin) :
     pin_(std::move(pin)),
-    view_(
-        ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(borrowed_data.data()), borrowed_data.size() * sizeof(T))),
+    view_(ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(borrowed_data.data()), borrowed_data.size() * sizeof(T))),
     type_info_(&typeid(T)) {
     register_pinned_memory_cache_release_callback();
 }

@@ -928,7 +928,6 @@ TEST_F(MeshBufferTestSuite, PinnedMemoryCacheUpgradesCoverageForSameHostBuffer) 
         experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, full_range, host_buffer, true);
     ASSERT_TRUE(repeated_full_mesh_pin);
     EXPECT_EQ(repeated_full_mesh_pin.get(), full_mesh_pin.get());
-
 }
 
 TEST_F(MeshBufferTestSuite, PinnedMemoryCacheEvictsOldestEntryToStayWithinLimit) {
@@ -982,7 +981,6 @@ TEST_F(MeshBufferTestSuite, PinnedMemoryCacheEvictsOldestEntryToStayWithinLimit)
 
     EXPECT_TRUE(first_weak.expired());
     EXPECT_FALSE(second_weak.expired());
-
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueReadShardsWithPinnedMemoryFullRangeUnaligned) {
