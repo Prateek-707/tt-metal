@@ -656,26 +656,27 @@ def test_demo_single_layer(device, model_path):
     assert len(results[0]) > len(prompts[0])
 
 
+_DEMO_PREFILL_LENGTHS = [128, 4096]
+
+
 @parametrize_mesh_with_fabric()
-@pytest.mark.parametrize("prefill_len", PREFILL_BUCKETS, ids=[f"prefill_{b}" for b in PREFILL_BUCKETS])
+@pytest.mark.parametrize("prefill_len", _DEMO_PREFILL_LENGTHS, ids=[f"prefill_{b}" for b in _DEMO_PREFILL_LENGTHS])
 def test_demo(mesh_device, model_path, prefill_len, request):
-    """Full model demo — runs on any multi-device mesh, parametrized over
-    every prefill bucket.
+    """Full model demo — runs on any multi-device mesh, parametrized over a
+    short and a long prefill bucket.
 
     Loads a tt_transformers sample prompt sized for the target bucket
-    (short hand-written prompts ≤256, long-context book excerpts ≥1k),
+    (short hand-written prompt for 128, long-context book excerpt for 4k),
     forces the prefill kernel to that exact length, and runs 200 decode
     iterations so the full prefill→decode pipeline is exercised end-to-end.
-
-    Lengths above --max-prefill (default 8192) are skipped; pass e.g.
-    --max-prefill=262144 to run the full long-context sweep up to Gemma4's
-    256k context window.
+    Wider per-length kernel coverage lives in the unit tests, which sweep
+    the full PREFILL_BUCKETS list under --max-prefill.
 
     Filter by mesh shape:
         pytest -k "1x2"               # N300 / TP=2
         pytest -k "1x8"               # T3K  / TP=8
     Filter by prefill length:
-        pytest -k "prefill_2048"      # 2k prefill only
+        pytest -k "prefill_4096"      # 4k prefill only
     """
     max_prefill = request.config.getoption("--max-prefill")
     if prefill_len > max_prefill:
