@@ -110,14 +110,7 @@ jobs:
             CIBW_ENABLE_LTO="${{ inputs.enable-lto && 'ON' || 'OFF' }}"
           CIBW_BEFORE_BUILD: "mkdir -p /tmp/ccache && ccache -z && ccache -p"
           CIBW_BEFORE_TEST: ccache -s
-          # Always set the test command; gate execution with CIBW_TEST_SKIP instead.
-          # GHA ternary cannot produce an empty string: `true && '' || fallback`
-          # short-circuits back to `fallback` because '' is falsy. CIBW_TEST_SKIP='*'
-          # correctly skips all tests for ASan builds without that pitfall.
           CIBW_TEST_COMMAND: 'python -c "import ttnn"'
-          # Skip the import smoke-test for ASan builds: the wheel is only used
-          # for Sphinx autodoc and the manylinux environment cannot reliably
-          # LD_PRELOAD the ASan runtime before Python starts.
           CIBW_TEST_SKIP: ${{ inputs.build-type == 'ASan' && '*' || '' }}
           CIBW_MANYLINUX_X86_64_IMAGE: harbor.ci.tenstorrent.net/${{ inputs.docker-image || 'docker-image-unresolved!' }}
 
