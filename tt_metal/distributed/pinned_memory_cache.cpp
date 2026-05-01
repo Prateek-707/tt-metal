@@ -248,14 +248,6 @@ std::shared_ptr<PinnedMemory> PinnedMemoryCache::try_pin(
     }
 }
 
-void PinnedMemoryCache::release(const DistributedHostBuffer& buffer) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    buffer.apply([this](const HostBuffer& shard) {
-        const void* addr = static_cast<const void*>(shard.view_bytes().data());
-        release_locked(addr);
-    });
-}
-
 void PinnedMemoryCache::release(const void* host_address) {
     std::lock_guard<std::mutex> lock(mutex_);
     release_locked(host_address);

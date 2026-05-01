@@ -56,11 +56,6 @@ HostTensor::HostTensor(HostTensor&& other, TensorSpec spec, TensorTopology topol
     other.impl.reset();
 }
 
-HostTensor::HostTensor(const HostTensor& other, TensorSpec spec, TensorTopology topology) {
-    TT_FATAL(other.impl != nullptr, "Cannot copy from a default-constructed or moved-from HostTensor.");
-    impl = std::make_unique<HostTensorImpl>(other.impl->buffer(), std::move(spec), std::move(topology));
-}
-
 HostTensor::HostTensor(const HostTensor& other) :
     impl(other.impl ? std::make_unique<HostTensorImpl>(*other.impl) : nullptr) {}
 

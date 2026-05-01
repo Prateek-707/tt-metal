@@ -13,7 +13,6 @@
 
 namespace tt::tt_metal {
 class HostBuffer;
-class DistributedHostBuffer;
 namespace distributed {
 class MeshDevice;
 class MeshCoordinateRangeSet;
@@ -71,12 +70,6 @@ public:
         const distributed::MeshCoordinateRangeSet& coordinate_range_set,
         HostBuffer& host_buffer,
         bool map_to_noc = false);
-
-    /**
-     * @brief Release all cache entries whose host address matches a shard
-     *        in the given DistributedHostBuffer.
-     */
-    void release(const DistributedHostBuffer& buffer);
 
     /**
      * @brief Release all cache entries whose host address matches `host_address`.

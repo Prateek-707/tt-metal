@@ -83,12 +83,6 @@ public:
      */
     HostTensor(HostTensor&& other, TensorSpec spec, TensorTopology topology);
 
-    /**
-     * Copy constructor with new spec and topology.
-     * Shares the underlying buffer with other (ref-counted) but uses the provided spec/topology.
-     */
-    HostTensor(const HostTensor& other, TensorSpec spec, TensorTopology topology);
-
     ~HostTensor();
 
     /**
