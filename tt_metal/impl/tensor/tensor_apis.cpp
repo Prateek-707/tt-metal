@@ -113,7 +113,7 @@ void enqueue_read_tensor(
     auto* device = mesh_buffer->device();
 
     DistributedHostBuffer dst_distributed_host_buffer = DistributedHostBuffer::create(device->get_view());
-    const size_t expected_size_bytes = device_tensor.tensor_spec().compute_packed_buffer_size_bytes();
+    const size_t expected_per_shard_size_bytes = device_tensor.tensor_spec().compute_packed_buffer_size_bytes();
 
     distributed::MeshCoordinateRange all_coords(device->shape());
     std::vector<distributed::MeshCoordinate> coords(all_coords.begin(), all_coords.end());
@@ -122,11 +122,11 @@ void enqueue_read_tensor(
             auto host_buffer = host_tensor.buffer().get_shard(coord);
             TT_FATAL(host_buffer.has_value(), "Host shard for device shard {} is not populated.", coord);
             TT_FATAL(
-                host_buffer->view_bytes().size() == expected_size_bytes,
-                "Host shard for device shard {} has invalid size: {} != {}",
+                host_buffer->view_bytes().size() >= expected_per_shard_size_bytes,
+                "Host shard for device shard {} has invalid size: {} < {}",
                 coord,
                 host_buffer->view_bytes().size(),
-                expected_size_bytes);
+                expected_per_shard_size_bytes);
 
             auto coord_range = distributed::MeshCoordinateRangeSet(distributed::MeshCoordinateRange(coord, coord));
             if (auto pinned = experimental::PinnedMemoryCache::instance().try_pin(
@@ -142,8 +142,7 @@ void enqueue_read_tensor(
     // Clear transient PinnedMemory references; the cache holds them long-term.
     dst_distributed_host_buffer.apply(
         [](HostBuffer& shard) { experimental::HostBufferSetPinnedMemory(shard, nullptr); });
-
-    host_tensor = HostTensor(host_tensor, device_tensor.tensor_spec(), device_tensor.tensor_topology());
+    host_tensor.update_tensor_topology(device_tensor.tensor_topology());
 }
 
 void enqueue_write_tensor(distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor) {
