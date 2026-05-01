@@ -75,7 +75,13 @@ ResolvedBindings resolve_bindings(
 
             result.rt_args.push_back({k, b.core, b.arg_idx, find_idx(b.buffer, "buffer_bindings"), false});
             registered_positions.insert(rt_binding_key(k, b.core, b.arg_idx));
-            registered_addresses.insert(b.buffer->address());
+            // Skip address 0: it's the default for unallocated buffers (e.g. graph-capture
+            // RunMode.NO_DISPATCH placeholders) and never a real allocation. Including 0
+            // would false-positive against any uint32_t arg legitimately set to 0 (counters,
+            // sentinels, "no value") in the value-vs-registered-address scan below.
+            if (const auto addr = b.buffer->address(); addr != 0) {
+                registered_addresses.insert(addr);
+            }
         }
 
         for (const auto& b : desc.kernels[k].common_buffer_bindings) {
@@ -93,7 +99,9 @@ ResolvedBindings resolve_bindings(
 
             result.rt_args.push_back({k, {}, b.arg_idx, find_idx(b.buffer, "common_buffer_bindings"), true});
             registered_positions.insert(rt_binding_key(k, kCommonArgSentinel, b.arg_idx));
-            registered_addresses.insert(b.buffer->address());
+            if (const auto addr = b.buffer->address(); addr != 0) {
+                registered_addresses.insert(addr);
+            }
         }
     }
 
