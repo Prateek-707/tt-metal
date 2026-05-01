@@ -33,6 +33,38 @@ def _get_model_path():
     return os.getenv("HF_MODEL") or os.getenv("GEMMA4_MODEL_PATH", _DEFAULT_MODEL_PATH)
 
 
+def build_hf_prefill_mask(seq_len, sliding_window=None):
+    """Build the HF-format prefill attention mask [1, 1, seq_len, seq_len].
+
+    Always causal. When sliding_window is set, also masks any (i, j) with
+    j < i - sliding_window + 1, matching what HF's Gemma4 mask construction
+    does internally for sliding_attention layers. Without this, an HF
+    reference run with a pure causal mask diverges from the TT prefill
+    once seq_len > sliding_window — TT applies the sliding window via the
+    SDPA op's sliding_window_size, the reference doesn't, and PCC tanks.
+    """
+    mask = torch.triu(torch.full((1, 1, seq_len, seq_len), float("-inf")), diagonal=1)
+    if sliding_window is not None and sliding_window > 0 and seq_len > sliding_window:
+        idx = torch.arange(seq_len)
+        outside_window = idx.unsqueeze(0) < (idx.unsqueeze(1) - sliding_window + 1)
+        mask = mask.masked_fill(outside_window.unsqueeze(0).unsqueeze(0), float("-inf"))
+    return mask
+
+
+def find_layer_idx(hf_text_config, layer_type):
+    """Return the first layer index whose type matches.
+
+    layer_type: "sliding_attention" or "full_attention". Raises if no match —
+    callers should pytest.skip when a model lacks a layer of the requested
+    type (e.g. early-layer-only configs that have no global layer in the
+    first N layers).
+    """
+    for i, lt in enumerate(hf_text_config.layer_types):
+        if lt == layer_type:
+            return i
+    raise ValueError(f"No layer of type {layer_type} in layer_types={hf_text_config.layer_types}")
+
+
 def is_moe_model():
     """Check if the current model has MoE enabled."""
     from transformers import AutoConfig

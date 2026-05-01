@@ -92,27 +92,7 @@ def prefill_forward(
             ttnn.fill_cache(v_cache, tt_v, batch_idx=user_id)
 
     # 6. SDPA (causal prefill, scale=1.0)
-    # Explicit SDPA program/compute configs are required for correctness at
-    # long seqs: with program_config=None the op picks defaults that drop PCC
-    # below threshold once seq >= 1024 (e.g. seq=4096 layer 0 dropped to 0.42).
-    # tt_transformers uses 64/256 chunks but typecasts Q to bf8 first; we keep
-    # bf16 inputs, so use chunk=128 to stay under the 1.5 MB per-core L1 budget
-    # — at 256 chunks, head_dim=512 (global) and even head_dim=256 (sliding)
-    # blow the static-CB allocation. fp32_dest_acc_en stabilises softmax over
-    # long Q chunks without affecting L1 (dest reg is HW, not CB).
     sliding_window = config.sliding_window if config.is_sliding else None
-    sdpa_program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
-        q_chunk_size=128,
-        k_chunk_size=128,
-        exp_approx_mode=False,
-    )
-    sdpa_compute_kernel_cfg = ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=False,
-    )
     tt_sdpa = ttnn.transformer.scaled_dot_product_attention(
         tt_q,
         tt_k,
@@ -120,8 +100,6 @@ def prefill_forward(
         is_causal=True,
         scale=1.0,
         sliding_window_size=sliding_window,
-        program_config=sdpa_program_config,
-        compute_kernel_config=sdpa_compute_kernel_cfg,
     )
     tt_q.deallocate(True)
     # Keep K/V alive for source layers; shared layers don't own them
