@@ -30,7 +30,7 @@ on:
 
 jobs:
   auto-triage:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     permissions:
       contents: write
       pull-requests: write

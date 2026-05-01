@@ -96,7 +96,7 @@ jobs:
   # This workflow only needs to pass the platform string.
 
   determine-scan-type:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       do-full-scan: ${{ steps.compute-outputs.outputs.do-full-scan }}
       do-scan: ${{ steps.compute-outputs.outputs.do-scan }}
@@ -373,7 +373,7 @@ jobs:
     if: >-
       ${{ always() && needs.clang-static-analyzer.result == 'success' &&
           inputs.debug-file-filter == '' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
 
     steps:
       - name: Download CodeChecker HTML report

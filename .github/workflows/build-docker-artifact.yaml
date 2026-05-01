@@ -87,7 +87,7 @@ on:
 jobs:
   metadata:
     name: "Artifact metadata"
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       platform_data: ${{ steps.metadata.outputs.platform_data }}
       ci_build_tag: ${{ steps.metadata.outputs.ci_build_tag }}
@@ -465,7 +465,7 @@ jobs:
       always() && !failure() && !cancelled() &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
         with:

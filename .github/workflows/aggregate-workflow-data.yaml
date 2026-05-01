@@ -19,7 +19,7 @@ on:
 
 jobs:
   fetch-data:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       cache-path: ${{ steps.fetch.outputs.cache-path }}
       commits-path: ${{ steps.fetch.outputs.commits-path }}
@@ -136,7 +136,7 @@ jobs:
 
   analyze-data:
     needs: fetch-data
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       has_failed_workflows: ${{ steps.analyze.outputs.has_failed_workflows }}
       has_regressions: ${{ steps.analyze.outputs.has_regressions }}
@@ -259,7 +259,7 @@ jobs:
   handle-failures:
     needs: analyze-data
     if: ${{ needs.analyze-data.outputs.has_failed_workflows == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       slack_ts: ${{ steps.slack-report.outputs.slack_ts }}
       slack_notification_status: ${{ steps.slack-status.outputs.status }}
@@ -303,7 +303,7 @@ jobs:
   trigger-auto-triage:
     needs: [analyze-data, handle-failures]
     if: ${{ always() && needs.analyze-data.result == 'success' && needs.analyze-data.outputs.has_regressions == 'true' && needs.handle-failures.outputs.slack_notification_status == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     permissions:
       actions: write
       contents: read

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   update-description:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Update PR Description
         uses: actions/github-script@v7

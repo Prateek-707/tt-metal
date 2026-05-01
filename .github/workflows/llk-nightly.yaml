@@ -58,7 +58,7 @@ jobs:
     needs:
       - nightly-test-wormhole
       - nightly-test-blackhole
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Check nightly test results
         uses: re-actors/alls-green@release/v1
@@ -67,7 +67,7 @@ jobs:
 
   report-status:
     name: "🔔 Report status"
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: always()
     needs: nightly-summary
     steps:

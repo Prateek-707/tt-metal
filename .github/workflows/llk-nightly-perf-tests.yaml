@@ -20,7 +20,7 @@ jobs:
 
   report-status:
     name: "🔔 Report status"
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: always()
     needs: nightly-performance-tests
     steps:

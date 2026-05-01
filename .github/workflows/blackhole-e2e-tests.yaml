@@ -120,7 +120,7 @@ jobs:
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
       enable-lto: ${{ inputs.enable-lto || false }}
   blackhole-multi-card-tests-matrix:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:

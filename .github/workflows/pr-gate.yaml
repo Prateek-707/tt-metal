@@ -150,7 +150,7 @@ jobs:
       manylinux-docker-image: ${{ needs.resolve-docker-pull-refs.outputs.manylinux-docker-image }}
   find-changed-files:
     if: github.event.action != 'destroyed' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       any-code-changed: ${{ steps.find-changes.outputs.any-code-changed }}
       docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
@@ -300,7 +300,7 @@ jobs:
   model-charts-sync:
     needs: [find-changed-files]
     if: ${{ needs.find-changed-files.outputs.model-charts-changed == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
     - name: Checkout repo
       uses: actions/checkout@v4
@@ -321,7 +321,7 @@ jobs:
     needs: [resolve-docker-pull-refs]
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     timeout-minutes: 140
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     container: ${{ needs.resolve-docker-pull-refs.outputs.ci-build-docker-image }}
     permissions:
       pull-requests: write
@@ -514,7 +514,7 @@ jobs:
       - llk-test-wormhole
       - llk-test-blackhole
       - llk-build-quasar
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Check if all jobs passed
         uses: tenstorrent/tt-metal/.github/actions/workflow-status@main

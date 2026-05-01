@@ -61,7 +61,7 @@ permissions:
 run-name: "Bisect on ${{ inputs.runner-label }}"
 jobs:
   determine-runner-config:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       runs-on-labels: ${{ steps.config.outputs.runs-on-labels }}
       arch-name: ${{ steps.config.outputs.arch-name }}

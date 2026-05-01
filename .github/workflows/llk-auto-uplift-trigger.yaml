@@ -54,7 +54,7 @@ permissions:
 jobs:
   update-submodule:
     if: inputs.recheck_tests != true
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       pr-number: ${{ steps.create-pr.outputs.pull-request-number }}
       should-run-wormhole: ${{ steps.analyze.outputs.should-run-wormhole }}
@@ -269,7 +269,7 @@ jobs:
       needs.update-submodule.outputs.has-changes == 'true' &&
       (needs.update-submodule.outputs.should-run-wormhole == 'true' ||
        needs.update-submodule.outputs.should-run-blackhole == 'true')
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     strategy:
       fail-fast: false
       matrix:
@@ -434,7 +434,7 @@ jobs:
 
   recheck-tests:
     if: inputs.recheck_tests == true
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       pr-number: ${{ steps.check.outputs.pr-number }}
     steps:
@@ -551,7 +551,7 @@ jobs:
         (inputs.recheck_tests != true && needs.update-submodule.outputs.has-changes == 'true' && needs.update-submodule.result == 'success' && (needs.run-tests.result == 'success' || needs.run-tests.result == 'skipped')) ||
         (inputs.recheck_tests == true && needs.recheck-tests.result == 'success')
       )
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -44,7 +44,7 @@ jobs:
   # release-docs jobs use the parsed distro/version values to construct image tags.
   # This is different from workflows that just pass platform to build-artifact.yaml.
   parse-platform:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       distro: ${{ steps.parse.outputs.distro }}
       version: ${{ steps.parse.outputs.version }}
@@ -108,7 +108,7 @@ jobs:
         enable-lto: false
 
   determine-test-skus:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       enabled-skus: ${{ steps.select-skus.outputs.enabled-skus }}
     steps:
@@ -139,7 +139,7 @@ jobs:
   # We need to tag the image used to reproduce the release later
   push-image-to-ghcr:
     needs: build-artifact-release
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -183,7 +183,7 @@ jobs:
   publish-wheels:
     name: "Publish wheels to internal PyPI"
     needs: build-artifact-release
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     permissions:
       id-token: write  # Required for AWS OIDC
     if: ${{ github.ref == 'refs/heads/main' }}

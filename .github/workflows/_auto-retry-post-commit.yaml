@@ -22,7 +22,7 @@ on:
 
 jobs:
   auto-retry:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
         with:

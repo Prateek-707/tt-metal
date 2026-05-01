@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   compute_and_notify:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
 
       - name: Checkout repository

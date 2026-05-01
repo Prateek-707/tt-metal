@@ -19,7 +19,7 @@ concurrency:
 jobs:
   detect-changes:
     name: "🔍 Detect changes"
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: |
       contains(fromJSON('["workflow_dispatch","workflow_call","schedule"]'), github.event_name) ||
       (github.event_name == 'pull_request' &&
@@ -113,7 +113,7 @@ jobs:
       - build-images
       - setup-and-test-wormhole
       - setup-and-test-blackhole
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Check if the required jobs succeeded or failed
         uses: re-actors/alls-green@release/v1

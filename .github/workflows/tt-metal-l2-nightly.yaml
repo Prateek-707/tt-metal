@@ -123,7 +123,7 @@ jobs:
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
       enable-lto: ${{ inputs.enable-lto || false }}
   generate-arch-matrix:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       # Dynamic matrices for each job type
       matrix-l2-tests: ${{ steps.parse.outputs.matrix-l2-tests }}

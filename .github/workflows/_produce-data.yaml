@@ -99,7 +99,7 @@ jobs:
             github.event.workflow_run.conclusion == 'cancelled')) ||
           github.event_name == 'workflow_call' ||
           github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
         with:
@@ -213,7 +213,7 @@ jobs:
             github.event.workflow_run.conclusion == 'cancelled')) ||
           github.event_name == 'workflow_call' ||
           github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
         with:

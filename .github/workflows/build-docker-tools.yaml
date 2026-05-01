@@ -32,7 +32,7 @@ on:
 jobs:
   metadata:
     name: "Tool metadata"
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       tool_tags: ${{ steps.metadata.outputs.tool_tags }}
     steps:

@@ -10,7 +10,7 @@ on:
 
 jobs:
   find-changed-files:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
     steps:
@@ -18,7 +18,7 @@ jobs:
         uses: tenstorrent/tt-metal/.github/actions/find-changed-files@v0.63.0
   pre-commit:
     name: Run Pre-commit Hooks
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     permissions:
       contents: write
       pull-requests: write
@@ -44,14 +44,14 @@ jobs:
             --to-ref ${{ env.PRE_COMMIT_TO_REF }}
         continue-on-error: false
   check-black:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Do Nothing
         run: echo "Black is covered by pre-commit. This is a placeholder to be removed after updating branch restrictions."
 
 
   check-spdx-licenses:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - name: Check SPDX licenses
@@ -60,13 +60,13 @@ jobs:
           ignore_config_file: '.github/spdx_ignore.yaml'
           verbose: 'true'
   check-metal-kernel-count:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - name: Check kernel count in base metal is less than maximum
         run: if (( $(find tt_metal/kernels/ -type f | wc -l) > 8 )); then exit 1; fi
   check-doc:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - name: Install ASPELL
@@ -74,7 +74,7 @@ jobs:
       - name: Run checks on docs
         run: TT_METAL_HOME=$(pwd) docs/spellcheck.sh
   check-docs-links:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     needs: find-changed-files
     # We get rate-limited if we run too often; only run when it's useful
     # Issue 21637: Disable check-docs-links for now to unblock developers
@@ -91,7 +91,7 @@ jobs:
           args: --verbose './README.md' './INSTALLING.md'  './docs/source/**/*.rst' './docs/source/**/*.md'
           fail: true
   check-forbidden-imports:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - name: Check ttnn is not used in tt_metal tests
@@ -101,7 +101,7 @@ jobs:
           if (( $(grep -Rnw 'tests/tt_metal' -e 'tt_lib' | wc -l ) > 0 )); then exit 1; fi
           if (( $(grep -Rnw 'tests/tt_metal' -e 'tt_eager' | wc -l ) > 10 )); then exit 1; fi
   check-interleaved-addr-gen-usage:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
         with:
@@ -171,7 +171,7 @@ jobs:
             echo "✅ No increase in InterleavedAddrGen usages found in changed files."
           fi
   check-sweeps-workflow:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5.0.0
@@ -182,7 +182,7 @@ jobs:
           pip install pyyaml
           python tests/sweep_framework/framework/sweeps_workflow_verification.py
   codeowners-validator:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - uses: mszostok/codeowners-validator@7f3f5e28c6d7b8dfae5731e54ce2272ca384592f # v0.7.4
@@ -190,7 +190,7 @@ jobs:
           checks: "files,duppatterns,syntax"
           experimental_checks: "avoid-shadowing"
   check-symlinks-valid:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - uses: actions/checkout@v4
       - name: Check for broken symlinks

@@ -27,7 +27,7 @@ on:
         description: "Enable Tracy ops recording for all tests"
 jobs:
   create-test-matrix:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       stable_matrix:   ${{ steps.ctm.outputs.stable_matrix }}
       unstable_matrix: ${{ steps.ctm.outputs.unstable_matrix }}
@@ -427,7 +427,7 @@ jobs:
   aggregate-ops-recording:
     needs: [nightly-wh-models, nightly-wh-models-civ2, nightly-bh-models]
     if: ${{ !cancelled() && inputs.enable-ops-recording }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -251,7 +251,7 @@ jobs:
 
   # Parse platform dropdown to extract distro/version/toolchain
   parse-platform:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       distro: ${{ steps.parse.outputs.distro }}
       version: ${{ steps.parse.outputs.version }}
@@ -292,7 +292,7 @@ jobs:
       ref: ${{ inputs.ref }}
   download-artifacts:
     if: ${{ inputs.use-artifacts-from-run != '' }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       build_artifact_name: ${{ steps.download.outputs.build-artifact-name }}
       wheel_artifact_name: ${{ steps.download.outputs.wheel-artifact-name }}
@@ -600,7 +600,7 @@ jobs:
   # Determine Python version based on platform
   determine-python-version:
     needs: parse-platform
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       python-version: ${{ steps.set-python-version.outputs.version }}
     steps:

@@ -10,7 +10,7 @@ on:
 jobs:
   copilot-autofix:
     name: 🤖 Copilot Autofix ClangSA Issue
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     permissions:
       contents: write
       pull-requests: write

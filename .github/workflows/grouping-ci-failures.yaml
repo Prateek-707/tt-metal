@@ -25,7 +25,7 @@ on:
 
 jobs:
   grouping-ci-failures:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     permissions:
       contents: read
       issues: write

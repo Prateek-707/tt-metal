@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       image_digest: ${{ steps.get-digest.outputs.IMAGE_DIGEST }}
     steps:
@@ -161,7 +161,7 @@ jobs:
   tag-docker-image-as-latest:
     if: ${{ !inputs.dry-run }}
     needs: [smoke-test-docker-image, create-docker-release-image]
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Docker login
         uses: docker/login-action@v3

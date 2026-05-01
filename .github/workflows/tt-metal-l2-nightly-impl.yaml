@@ -910,7 +910,7 @@ jobs:
         shell: bash
         working-directory: /work # https://github.com/actions/runner/issues/878
     name: ttnn compute-fused validation tests ${{ inputs.arch }} ${{ inputs.runner-label }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: 🧬 Checkout Repository
         uses: actions/checkout@v4

@@ -201,7 +201,7 @@ jobs:
     uses: ./.github/workflows/check-harbor.yaml
 
   generate-matrix:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       civ2-matrix: ${{ steps.set-matrix.outputs.civ2-matrix }}
@@ -270,7 +270,7 @@ jobs:
       enable-lto: ${{ inputs.enable-lto || false }}
 
   resolve-artifacts:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     needs: [build-artifact]
     if: ${{ !cancelled() && (inputs.dev-docker-image != '' || needs.build-artifact.result == 'success') }}
     outputs:

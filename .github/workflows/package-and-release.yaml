@@ -61,7 +61,7 @@ env:
 
 jobs:
   release-precheck:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       is-release-candidate: ${{ steps.get-is-release-candidate-and-tag-type.outputs.is-release-candidate }}
       tag-type: ${{ steps.get-is-release-candidate-and-tag-type.outputs.tag-type }}
@@ -163,7 +163,7 @@ jobs:
 
   publish-to-pypi:
     needs: [build-test-publish, create-tag]
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: ${{ github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v') || inputs.dry-run }}
     environment:
       name: pypi
@@ -200,7 +200,7 @@ jobs:
   create-changelog:
     needs: [create-tag, release-precheck]
     permissions: read-all
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -262,7 +262,7 @@ jobs:
     if: ${{ !inputs.dry-run }}
     needs: create-changelog
     permissions: read-all
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -291,7 +291,7 @@ jobs:
 
   check-existing-release:
     needs: [create-tag, create-release-notes, build-test-publish]
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: ${{ !cancelled() }}
     concurrency: create_upload_draft_release
     outputs:
@@ -397,7 +397,7 @@ jobs:
     needs: [check-existing-release, create-tag]
     # May accidentally create two releases without restricting to 1 job
     concurrency: create_upload_draft_release
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: ${{ !cancelled() &&
             needs.check-existing-release.result == 'success' &&
             needs.check-existing-release.outputs.should-skip-release != 'true' &&
@@ -483,7 +483,7 @@ jobs:
   convert-draft-to-prerelease:
     needs: [create-and-upload-draft-release, create-tag]
     concurrency: create_upload_draft_release
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     if: ${{ !cancelled() && needs.create-and-upload-draft-release.result == 'success' && !inputs.dry-run && github.run_attempt == '1' }}
     steps:
       - name: Checkout
@@ -512,7 +512,7 @@ jobs:
           echo "Successfully converted release $TAG_VERSION to prerelease"
 
   check-stable-for-new-commits:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     #Only run on schedule or main branch pushes
     if: ${{ github.event_name == 'schedule' || github.ref == 'refs/heads/main' }}
     steps:
@@ -631,7 +631,7 @@ jobs:
 
   trigger-prod-after-rc-success:
     needs: [build-test-publish, release-precheck, create-tag]
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     # Only trigger if we are on an RC and the RC build-test-publish succeeded
     if: ${{ needs.release-precheck.outputs.tag-type == 'rc' && success() }}
     steps:

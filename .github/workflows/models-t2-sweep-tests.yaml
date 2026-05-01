@@ -50,7 +50,7 @@ permissions:
 
 jobs:
   resolve-skus:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       enabled-skus: ${{ steps.resolve.outputs.enabled-skus }}
     steps:

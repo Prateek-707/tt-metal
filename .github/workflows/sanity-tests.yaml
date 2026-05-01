@@ -219,7 +219,7 @@ jobs:
       ref: ${{ inputs.ref || github.sha }}
 
   resolve-artifacts:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     needs: [build-artifact]
     if: ${{ !cancelled() && (inputs.dev-docker-image != '' || needs.build-artifact.result == 'success') }}
     outputs:
@@ -275,7 +275,7 @@ jobs:
   tests-to-run:
     needs: [resolve-artifacts]
     if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       ttnn-unit-tests: ${{ steps.set-ttnn-unit-tests.outputs.should-run }}
       models-unit-tests: ${{ steps.set-models-unit-tests.outputs.should-run }}

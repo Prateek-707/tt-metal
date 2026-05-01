@@ -114,7 +114,7 @@ jobs:
       dev-docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
 
   generate-fabric-matrix:
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:

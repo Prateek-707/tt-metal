@@ -56,7 +56,7 @@ jobs:
 
   validate-pr:
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     needs: [run-tt-train-tests]
     steps:
       - run: |

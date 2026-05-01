@@ -15,7 +15,7 @@ on:
 jobs:
   check-and-notify:
     name: Check trigger and send notification
-    runs-on: ubuntu-latest
+    runs-on: tt-ubuntu-light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
