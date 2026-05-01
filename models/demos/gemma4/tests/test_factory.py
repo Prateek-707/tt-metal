@@ -65,6 +65,18 @@ def find_layer_idx(hf_text_config, layer_type):
     raise ValueError(f"No layer of type {layer_type} in layer_types={hf_text_config.layer_types}")
 
 
+def num_layers_for_full_attention_group(hf_text_config):
+    """Smallest prefix of layers that includes one full-attention block.
+
+    Gemma4 stacks N sliding layers followed by one full layer; this helper
+    returns N+1 so that a model truncated to that many layers exercises both
+    the sliding and the full path. The group size depends on the variant:
+    E2B has 4 sliding then full (returns 5); the larger variants have 5
+    sliding then full (returns 6).
+    """
+    return find_layer_idx(hf_text_config, "full_attention") + 1
+
+
 def is_moe_model():
     """Check if the current model has MoE enabled."""
     from transformers import AutoConfig
