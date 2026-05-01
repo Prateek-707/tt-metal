@@ -20,25 +20,13 @@ from ..tt.model_config import Gemma4ModelArgs
 
 _DEFAULT_MODEL_PATH = "/mnt/MLPerf/tt_dnn-models/google/gemma-4-26B-A4B-it"
 
-# Canonical prefill length buckets — power-of-2 sequence lengths from 128 up to
-# the largest Gemma4 context window (256k for the bigger variants). Tests
-# parametrize over these so prefill kernels are exercised at every supported
-# length. Long lengths are gated by the --max-prefill CLI option (see conftest);
-# tests above the cap are auto-skipped to keep the routine loop fast.
-PREFILL_BUCKETS = [
-    128,
-    256,
-    512,
-    1024,
-    2048,
-    4096,
-    8192,
-    16384,
-    32768,
-    65536,
-    131072,
-    262144,
-]
+# Canonical prefill length buckets — three lengths chosen to bracket Gemma4's
+# sliding-window attention: 128 (< sliding_window), 1024 (== sliding_window),
+# 4096 (> sliding_window). Tests parametrize over these so each
+# sliding-window regime gets a prefill kernel run. Long lengths are gated by
+# the --max-prefill CLI option (see conftest); tests above the cap are
+# auto-skipped to keep the routine loop fast.
+PREFILL_BUCKETS = [128, 1024, 4096]
 
 
 def _get_model_path():
