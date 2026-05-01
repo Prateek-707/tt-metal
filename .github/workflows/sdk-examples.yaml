@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       build-type:
-        description: 'Build type of the installed packages (Release or ASan). When ASan, the ASan runtime is installed and LD_PRELOAD is set.'
+        description: 'Build type of the installed packages (Release or ASan).'
         required: false
         type: string
         default: 'Release'
@@ -52,31 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           apt update
-          DEBIAN_FRONTEND=noninteractive TZ=UTC apt install -y -q libprotobuf-dev # this is being installed for testing dependency conflicts with protobuf
-
-          # ASan-instrumented shared libraries need the ASan runtime at load time.
-          # The basic-dev image doesn't ship clang, so install the runtime package.
-          if [ "${{ inputs.build-type }}" = "ASan" ]; then
-            DEBIAN_FRONTEND=noninteractive apt install -y -q \
-              software-properties-common wget gnupg
-            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | apt-key add -
-            echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" \
-              > /etc/apt/sources.list.d/llvm-20.list
-            apt update
-            DEBIAN_FRONTEND=noninteractive apt install -y -q clang-20 libclang-rt-20-dev
-
-            # clang-20 uses per-target resource dirs (lib/<triple>/), but
-            # libclang-rt-20-dev from the LLVM APT repo installs to the legacy
-            # path (lib/linux/).  Create a symlink so the linker finds the
-            # sanitizer runtimes during cmake compiler checks and builds.
-            CLANG_RESOURCE=$(clang-20 --print-resource-dir)
-            CLANG_RT_SEARCH=$(clang-20 -print-runtime-dir)  # e.g. .../lib/x86_64-pc-linux-gnu
-            CLANG_RT_LEGACY="${CLANG_RESOURCE}/lib/linux"
-            if [ -d "$CLANG_RT_LEGACY" ] && [ ! -d "$CLANG_RT_SEARCH" ]; then
-              ln -sfn "$CLANG_RT_LEGACY" "$CLANG_RT_SEARCH"
-              echo "Symlinked $CLANG_RT_SEARCH -> $CLANG_RT_LEGACY"
-            fi
-          fi
+          DEBIAN_FRONTEND=noninteractive TZ=UTC apt install -y -q libprotobuf-dev
 
           apt install -y ./pkgs/tt-metalium_*.deb ./pkgs/tt-metalium-jit_*.deb ./pkgs/tt-metalium-dev_*.deb
 
@@ -90,40 +66,8 @@ jobs:
       - name: Set up ASan environment
         if: inputs.build-type == 'ASan'
         run: |
-          set -euo pipefail
-          # Locate the ASan runtime — needed for LD_PRELOAD when running
-          # executables linked against ASan-instrumented shared libraries.
-          ASAN_LIB=""
-          for candidate in \
-            "$(clang-20 -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null)" \
-            "$(clang-20 -print-file-name=libclang_rt.asan.so 2>/dev/null)" \
-            "$(find /usr -name 'libclang_rt.asan*.so' -type f 2>/dev/null | head -1)"; do
-            if [ -f "$candidate" ]; then
-              ASAN_LIB="$candidate"
-              break
-            fi
-          done
-          if [ -z "$ASAN_LIB" ]; then
-            echo "::error::Could not find ASan runtime library"
-            find /usr -name "libclang_rt.*" -type f 2>/dev/null || true
-            exit 1
-          fi
-          echo "Using ASan runtime: $ASAN_LIB"
-
-          # The clang runtime directory contains all sanitizer .so files (ASan,
-          # UBSan, etc.).  The installed tt-metal libraries were built with
-          # -fsanitize=address,leak,undefined so they reference both the ASan AND
-          # UBSan runtimes.  Adding the directory to LD_LIBRARY_PATH lets the
-          # dynamic linker find every runtime .so it needs.
-          CLANG_RT_DIR="$(dirname "$ASAN_LIB")"
-          echo "Clang runtime dir: $CLANG_RT_DIR"
-          ls "$CLANG_RT_DIR"/libclang_rt.* || true
-
-          echo "ASAN_LIB=$ASAN_LIB" >> "$GITHUB_ENV"
-          echo "CLANG_RT_DIR=$CLANG_RT_DIR" >> "$GITHUB_ENV"
+          CLANG_RT_DIR="$(clang-20 -print-resource-dir)/lib/linux"
           echo "LD_LIBRARY_PATH=$CLANG_RT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          # LD_PRELOAD is set per-command in the run step (not globally) to avoid
-          # interfering with cmake / ninja / compiler-check sub-processes.
           echo "ASAN_OPTIONS=detect_leaks=0:color=always" >> "$GITHUB_ENV"
           echo "LSAN_OPTIONS=suppressions=/usr/share/tt-metalium/lsan.supp" >> "$GITHUB_ENV"
 
@@ -141,12 +85,7 @@ jobs:
 
           ASAN_BUILD="${{ inputs.build-type == 'ASan' && 'true' || 'false' }}"
 
-          # Examples with known ASan issues that are skipped until fixed upstream.
-          # Each entry is an example directory basename (space-separated).
-          #   NoC_tile_transfer: heap-buffer-overflow — src_vec is 2 bytes but the
-          #     dispatch layer reads 32-byte chunks from it (#43381)
-          #   hello_world_datatypes_kernel: same pattern — init_data is 4 bytes
-          #     (1 float) written to a 2048-byte DRAM buffer (#43381)
+          # Known ASan failures tracked in #43381 — skip until fixed upstream.
           ASAN_SKIP_EXAMPLES="NoC_tile_transfer hello_world_datatypes_kernel"
 
           FAILED_EXAMPLES=""
@@ -155,28 +94,18 @@ jobs:
 
             example_name=$(basename "$example")
 
-            # Skip examples with known ASan issues
             if [ "$ASAN_BUILD" = "true" ] && echo "$ASAN_SKIP_EXAMPLES" | grep -qw "$example_name"; then
-              echo "::warning::Skipping ${example_name} under ASan (known issue)"
+              echo "::warning::Skipping ${example_name} under ASan (known issue, #43381)"
               continue
             fi
 
-            # Wouldn't it be nice if we could have nested groups?
-            # Yeah, others thought so, too. https://github.com/actions/toolkit/issues/1001
+            # https://github.com/actions/toolkit/issues/1001
             echo "::group::${example_name} - build"
             cd "$(mktemp -d)"
 
             CMAKE_ARGS=(-G Ninja -S "$example" -B .)
             if [ "$ASAN_BUILD" = "true" ]; then
-              # The installed libs were built with -fsanitize=address,leak,undefined.
-              # The examples must use the same flags so the sanitizer runtimes match.
-              # Use an array so flags with spaces are passed correctly to cmake.
               SANITIZE_FLAGS="-fno-omit-frame-pointer -fsanitize=address,leak,undefined"
-              # clang-20 treats narrowing conversions as errors (-Wc++11-narrowing).
-              # The installed examples (e.g. noc_tile_transfer.cpp) pass DeviceAddr
-              # (unsigned long) into initializer lists expecting unsigned int — valid
-              # under gcc-12 but rejected by clang. Suppress until the examples are
-              # fixed upstream.
               CMAKE_ARGS+=(
                 "-DCMAKE_C_FLAGS=${SANITIZE_FLAGS}"
                 "-DCMAKE_CXX_FLAGS=${SANITIZE_FLAGS} -Wno-c++11-narrowing"
@@ -184,12 +113,6 @@ jobs:
               )
             fi
 
-            # Clear LD_PRELOAD during build so cmake's compiler checks and
-            # ninja/compiler sub-processes don't run under ASan needlessly.
-            # Under ASan the merge with main can introduce header mismatches
-            # (e.g. a new tt-metalium header not yet packaged in the dev deb).
-            # Tolerate compile failures: warn and continue instead of aborting
-            # the whole job — that way the remaining examples still get tested.
             if ! LD_PRELOAD="" cmake "${CMAKE_ARGS[@]}" || ! LD_PRELOAD="" cmake --build .; then
               echo "::endgroup::"
               echo "::warning::${example_name} failed to compile — skipping"
@@ -198,18 +121,10 @@ jobs:
             fi
             echo "::endgroup::"
 
-            # Find and run the built executable
             exec_path=$(find . -maxdepth 2 -type f -executable -not -name "*.so")
             for exe in $exec_path; do
               exe_basename=$(basename "$exe")
               echo "::group::${exe_basename} - run"
-              # NOTE: Do NOT LD_PRELOAD the ASan runtime here.  The example was
-              # compiled with -fsanitize=address so it already links the ASan
-              # runtime statically.  Preloading the shared ASan .so on top of
-              # that causes "linked against incompatible ASan runtimes" and an
-              # immediate abort.  LD_LIBRARY_PATH (set in the env step) is
-              # enough for the dynamic linker to find the UBSan/LSan .so files
-              # that the installed tt-metal shared libraries depend on.
               rc=0
               "$exe" || rc=$?
               if [ $rc -ne 0 ]; then
