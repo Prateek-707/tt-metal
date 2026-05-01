@@ -111,6 +111,7 @@ class Gemma4Model:
         num_layers=None,
         paged_attention_config=None,
         create_kv_cache=True,
+        precision=None,
         # Legacy parameters — ignored
         transformation_mats=None,
     ):
@@ -125,6 +126,23 @@ class Gemma4Model:
         self.max_seq_len = max_seq_len
         self.hidden_size_per_layer_input = getattr(hf_config, "hidden_size_per_layer_input", 0) or 0
         n_layers = num_layers or hf_config.num_hidden_layers
+
+        # Per-module dtype resolution. ``precision`` (Gemma4Precision) holds
+        # any overrides loaded from precision_overrides.json; modules without
+        # an override fall back to ``dtype`` (the model-wide default). Dtypes
+        # are then threaded explicitly through DecoderLayer / used directly
+        # for embedding + lm_head, so each weight loads at the right precision
+        # and lands in a cache file tagged with that dtype.
+        from models.demos.gemma4.tt.precision import Gemma4Precision
+
+        if precision is None:
+            precision = Gemma4Precision()
+        shared_mlp_dtype = precision.get("shared_mlp", dtype)
+        attention_dtype = precision.get("attention", dtype)
+        experts_dtype = precision.get("experts", dtype)
+        router_dtype = precision.get("router", dtype)
+        embedding_dtype = precision.get("embedding", dtype)
+        lm_head_dtype = precision.get("lm_head", dtype)
 
         # KV sharing map: layers after (full_n_layers - num_kv_shared_layers) share KV
         # from the last non-shared layer of the same type
@@ -159,6 +177,8 @@ class Gemma4Model:
         tp = mesh_config.tp if mesh_config else 1
         tp_suffix = f"_tp{tp}" if tp > 1 else ""
 
+        from models.demos.gemma4.tt.precision import dtype_to_str
+
         if state_dict and "model.language_model.embed_tokens.weight" in state_dict:
             embed_key = "model.language_model.embed_tokens.weight"
         elif state_dict and "model.embed_tokens.weight" in state_dict:
@@ -175,31 +195,35 @@ class Gemma4Model:
                 embed_mapper = mesh_config.column_parallel(mesh_device)
             else:
                 embed_mapper = replicate
+            embed_suffix = f"_{dtype_to_str(embedding_dtype)}"
             self.embedding_weight = ttnn.as_tensor(
                 embed_weight.unsqueeze(0).unsqueeze(0),
                 device=mesh_device,
-                dtype=ttnn.bfloat16,
+                dtype=embedding_dtype,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 mesh_mapper=embed_mapper,
-                cache_file_name=get_cache_file_name(tensor_cache_path, f"embed_tokens.weight{tp_suffix}"),
+                cache_file_name=get_cache_file_name(tensor_cache_path, f"embed_tokens.weight{tp_suffix}{embed_suffix}"),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
             # LM head (tied with embeddings): column-parallel (shard vocab dim)
             # Each device holds [hidden, vocab/TP]; all-gather logits after softcapping.
+            # Default is bfloat16 — bfloat8_b is generally too lossy for 262k-vocab
+            # argmax, but the override is exposed for systems that genuinely
+            # need the DRAM relief and can tolerate the precision loss.
             lm_head_weight = embed_weight.transpose(0, 1).unsqueeze(0).unsqueeze(0)
             if tp > 1:
                 lm_mapper = mesh_config.column_parallel(mesh_device)
             else:
                 lm_mapper = replicate
-            # Always bfloat16 for LM head — bfloat8_b is too lossy for 262k-vocab argmax
+            lm_head_suffix = f"_{dtype_to_str(lm_head_dtype)}"
             self.lm_head_weight = ttnn.as_tensor(
                 lm_head_weight,
                 device=mesh_device,
-                dtype=ttnn.bfloat16,
+                dtype=lm_head_dtype,
                 layout=ttnn.TILE_LAYOUT,
                 mesh_mapper=lm_mapper,
-                cache_file_name=get_cache_file_name(tensor_cache_path, f"lm_head.weight{tp_suffix}"),
+                cache_file_name=get_cache_file_name(tensor_cache_path, f"lm_head.weight{tp_suffix}{lm_head_suffix}"),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
         else:
@@ -242,6 +266,10 @@ class Gemma4Model:
                 layer_idx=i,
                 ccl_manager=ccl_manager,
                 dtype=dtype,
+                shared_mlp_dtype=shared_mlp_dtype,
+                attention_dtype=attention_dtype,
+                experts_dtype=experts_dtype,
+                router_dtype=router_dtype,
                 tensor_cache_path=tensor_cache_path,
                 mesh_config=mesh_config,
                 max_seq_len=max_seq_len,
