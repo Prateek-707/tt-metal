@@ -20,6 +20,7 @@ from ...tests.test_factory import (
     TestFactory,
     build_hf_prefill_mask,
     compare_tensors,
+    get_pcc_threshold,
     parametrize_batch_seq,
     parametrize_mesh_with_fabric,
 )
@@ -130,7 +131,7 @@ def _create_gemma4_model_args(hf_text_config):
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_idx", [0], ids=["sliding"])
 @parametrize_batch_seq(configs=[(1, L) for L in PREFILL_BUCKETS])
-def test_layer_forward(batch_size, seq_len, layer_idx, mesh_device, reset_seeds):
+def test_layer_forward(batch_size, seq_len, layer_idx, mesh_device, reset_seeds, request):
     """
     Full decoder layer PCC test: compares TT layer against HF reference.
 
@@ -209,7 +210,7 @@ def test_layer_forward(batch_size, seq_len, layer_idx, mesh_device, reset_seeds)
         .float()
     )
 
-    passing, pcc_msg = compare_tensors(tt_output_torch, hf_output, pcc_threshold=0.95)
+    passing, pcc_msg = compare_tensors(tt_output_torch, hf_output, pcc_threshold=get_pcc_threshold(request))
     assert passing, f"Full layer (layer_idx={layer_idx}, tp={tp}) PCC too low: {pcc_msg}"
 
 
@@ -218,7 +219,7 @@ def test_layer_forward(batch_size, seq_len, layer_idx, mesh_device, reset_seeds)
 
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_idx", [0], ids=["sliding"])
-def test_layer_forward_decode(layer_idx, mesh_device, reset_seeds):
+def test_layer_forward_decode(layer_idx, mesh_device, reset_seeds, request):
     """
     Full decoder layer decode test (seq_len=1, fully on device).
 
@@ -351,5 +352,5 @@ def test_layer_forward_decode(layer_idx, mesh_device, reset_seeds):
     )
 
     # Relaxed threshold for decode: MoE router bf16 topk can pick different experts
-    passing, pcc_msg = compare_tensors(tt_output_torch, hf_output, pcc_threshold=0.90)
+    passing, pcc_msg = compare_tensors(tt_output_torch, hf_output, pcc_threshold=get_pcc_threshold(request))
     assert passing, f"Full layer decode (layer_idx={layer_idx}, tp={tp}) PCC too low: {pcc_msg}"

@@ -8,7 +8,9 @@ Uses HF_MODEL env var to determine which model variant to test against.
 All HF reference configs and layers are created from the real checkpoint.
 """
 
+import json
 import os
+from functools import lru_cache
 
 import pytest
 import torch
@@ -19,6 +21,7 @@ from ..config import MeshConfig, ModeConfig
 from ..tt.model_config import Gemma4ModelArgs
 
 _DEFAULT_MODEL_PATH = "/mnt/MLPerf/tt_dnn-models/google/gemma-4-26B-A4B-it"
+_PCC_THRESHOLDS_PATH = os.path.join(os.path.dirname(__file__), "pcc_thresholds.json")
 
 # Canonical prefill length buckets — three lengths chosen to bracket Gemma4's
 # sliding-window attention: 128 (< sliding_window), 1024 (== sliding_window),
@@ -75,6 +78,55 @@ def num_layers_for_full_attention_group(hf_text_config):
     sliding then full (returns 6).
     """
     return find_layer_idx(hf_text_config, "full_attention") + 1
+
+
+@lru_cache(maxsize=1)
+def _load_pcc_thresholds():
+    """Read the PCC threshold table from disk, once per process."""
+    with open(_PCC_THRESHOLDS_PATH) as f:
+        return json.load(f)
+
+
+def _model_key():
+    """Bucket key matching the top level of pcc_thresholds.json — the
+    basename of the resolved model path (e.g. "gemma-4-E2B-it")."""
+    return os.path.basename(_get_model_path().rstrip("/"))
+
+
+def _mesh_key_from_node_name(node_name):
+    """Extract the mesh-shape suffix (e.g. "1x1") from a pytest node name.
+
+    parametrize_mesh_with_fabric appends an id like "1x1" / "1x2" / "1x8";
+    pytest joins it with "-" as the trailing param. Returns None if no
+    recognisable mesh-shape suffix is found.
+    """
+    if "[" not in node_name:
+        return None
+    inside = node_name[node_name.index("[") + 1 : node_name.rindex("]")]
+    last = inside.rsplit("-", 1)[-1]
+    if "x" in last and last.replace("x", "").isdigit():
+        return last
+    return None
+
+
+def get_pcc_threshold(request, default=0.99):
+    """Look up the PCC threshold for the current pytest node.
+
+    Returns the per-test threshold from pcc_thresholds.json under
+    [<model>][<mesh-shape>][<node-name>]. Falls back to ``default`` (0.99)
+    when the entry is missing — that's the "haven't measured yet" path that
+    new tests / unmeasured (model, system) combinations land on.
+
+    Tests should call this with the pytest ``request`` fixture instead of
+    hardcoding 0.95 / 0.90 inline so the table stays the single source of
+    truth across runs.
+    """
+    table = _load_pcc_thresholds()
+    node_name = request.node.name
+    mesh_key = _mesh_key_from_node_name(node_name)
+    model_entry = table.get(_model_key(), {})
+    mesh_entry = model_entry.get(mesh_key, {}) if mesh_key else {}
+    return mesh_entry.get(node_name, default)
 
 
 def is_moe_model():

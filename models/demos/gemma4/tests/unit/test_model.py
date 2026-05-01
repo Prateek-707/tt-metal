@@ -17,6 +17,7 @@ from models.demos.gemma4.tt.model_config import Gemma4ModelArgs
 from ...tests.test_factory import (
     TestFactory,
     compare_tensors,
+    get_pcc_threshold,
     num_layers_for_full_attention_group,
     parametrize_mesh_with_fabric,
 )
@@ -190,7 +191,7 @@ def _hf_model_state_to_tt_state(hf_model):
 
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_group", ["sliding_only", "full_group"])
-def test_single_layer_model(mesh_device, layer_group, reset_seeds):
+def test_single_layer_model(mesh_device, layer_group, reset_seeds, request):
     """Test few-layer model with random weights against HF reference.
 
     layer_group:
@@ -284,7 +285,7 @@ def test_single_layer_model(mesh_device, layer_group, reset_seeds):
         .float()
     )
 
-    passing, pcc_msg = compare_tensors(tt_logits_torch, hf_logits, pcc_threshold=0.90)
+    passing, pcc_msg = compare_tensors(tt_logits_torch, hf_logits, pcc_threshold=get_pcc_threshold(request))
     logger.info(f"TP={tp} group={layer_group} ({num_layers}-layer) PCC: {pcc_msg}")
     assert passing, f"Single-layer model (group={layer_group}, layers={num_layers}, tp={tp}) PCC too low: {pcc_msg}"
 
@@ -293,7 +294,7 @@ def test_single_layer_model(mesh_device, layer_group, reset_seeds):
 
 
 @parametrize_mesh_with_fabric()
-def test_full_model(mesh_device, reset_seeds):
+def test_full_model(mesh_device, reset_seeds, request):
     """Test full model (all layers, real weights) against HuggingFace reference.
 
     Runs on any mesh where the model fits in DRAM. Smaller models (E2B, E4B)
@@ -418,9 +419,7 @@ def test_full_model(mesh_device, reset_seeds):
     hf_compare = hf_logits[:, :seq_len, :]
     tt_compare = tt_logits_torch[:, :seq_len, :]
 
-    # TODO: investigate low end-to-end PCC on the MoE model and raise this back to 0.90.
-    pcc_threshold = 0.85 if is_moe else 0.90
-    passing, pcc_msg = compare_tensors(tt_compare, hf_compare, pcc_threshold=pcc_threshold)
+    passing, pcc_msg = compare_tensors(tt_compare, hf_compare, pcc_threshold=get_pcc_threshold(request))
     logger.info(f"Full model PCC (seq_len={seq_len}): {pcc_msg}")
 
     # Also check that argmax tokens match for the last position

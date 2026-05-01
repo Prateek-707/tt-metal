@@ -27,6 +27,7 @@ from ...tests.test_factory import (
     build_hf_prefill_mask,
     compare_tensors,
     find_layer_idx,
+    get_pcc_threshold,
     parametrize_mesh_with_fabric,
 )
 
@@ -96,8 +97,9 @@ def _from_device(tensor, mesh_device):
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_type", ["sliding_attention", "full_attention"], ids=["sliding", "global"])
 @pytest.mark.parametrize("seq_len", PREFILL_BUCKETS, ids=[f"seq{b}" for b in PREFILL_BUCKETS])
-def test_attention_prefill(layer_type, seq_len, mesh_device, reset_seeds):
-    """Test prefill attention against HF reference with PCC >= 0.95.
+def test_attention_prefill(layer_type, seq_len, mesh_device, reset_seeds, request):
+    """Test prefill attention against HF reference; threshold per
+    pcc_thresholds.json (defaults to 0.99 when unmeasured).
 
     Resolves the layer index by layer_type so the test runs against an actual
     sliding/global layer regardless of model variant (E2B has full layers at
@@ -129,7 +131,7 @@ def test_attention_prefill(layer_type, seq_len, mesh_device, reset_seeds):
     tt_output = tt_attn(x_tt, rope_mats=(cos_tt, sin_tt), is_decode=False)
     tt_output_torch = _from_device(tt_output, mesh_device).squeeze(0).float()
 
-    passing, pcc_msg = compare_tensors(tt_output_torch, ref_output, pcc_threshold=0.95)
+    passing, pcc_msg = compare_tensors(tt_output_torch, ref_output, pcc_threshold=get_pcc_threshold(request))
     assert passing, (
         f"Attention prefill (layer_type={layer_type}, layer_idx={layer_idx}, "
         f"seq={seq_len}, tp={mesh_config.tp}) PCC too low: {pcc_msg}"
@@ -142,7 +144,7 @@ def test_attention_prefill(layer_type, seq_len, mesh_device, reset_seeds):
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1)])
 @pytest.mark.parametrize("layer_idx", [0, 5], ids=["sliding", "global"])
 @pytest.mark.parametrize("position", [0, 32, 512, 1023, 1024, 1500, 2047], ids=lambda p: f"pos{p}")
-def test_rope_pcc(layer_idx, position, mesh_device, reset_seeds):
+def test_rope_pcc(layer_idx, position, mesh_device, reset_seeds, request):
     """Test RoPE cos/sin values and apply_rope PCC at various decode positions up to 2k.
 
     Compares TT rotary embedding output against HF reference at each position.
@@ -198,7 +200,7 @@ def test_rope_pcc(layer_idx, position, mesh_device, reset_seeds):
     sin_pcc = torch.corrcoef(torch.stack([sin_at_pos, sin_ref_flat]))[0, 1].item()
 
     # Check rotated output PCC
-    passing, pcc_msg = compare_tensors(tt_rotated_torch, ref_rotated, pcc_threshold=0.98)
+    passing, pcc_msg = compare_tensors(tt_rotated_torch, ref_rotated, pcc_threshold=get_pcc_threshold(request))
     assert passing, (
         f"RoPE output PCC too low at position {position} (layer={layer_idx}): {pcc_msg}\n"
         f"  cos PCC: {cos_pcc:.6f}, sin PCC: {sin_pcc:.6f}"
@@ -227,7 +229,7 @@ def _build_sliding_window_mask(cache_len, sliding_window):
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1)])
 @pytest.mark.parametrize("layer_idx", [0, 5], ids=["sliding", "global"])
 @pytest.mark.parametrize("cache_len", [32, 512, 1023, 1500], ids=lambda c: f"cache{c}")
-def test_attention_decode_paged(layer_idx, cache_len, mesh_device, reset_seeds):
+def test_attention_decode_paged(layer_idx, cache_len, mesh_device, reset_seeds, request):
     """Test decode attention with paged KV cache against HF reference.
 
     Tests at various cache lengths including positions beyond the sliding window (1024).
@@ -330,7 +332,7 @@ def test_attention_decode_paged(layer_idx, cache_len, mesh_device, reset_seeds):
     )
     tt_output_torch = ttnn.to_torch(tt_output).squeeze(0).float()
 
-    passing, pcc_msg = compare_tensors(tt_output_torch, ref_output, pcc_threshold=0.95)
+    passing, pcc_msg = compare_tensors(tt_output_torch, ref_output, pcc_threshold=get_pcc_threshold(request))
     assert passing, (
         f"Attention paged decode (layer={layer_idx}, cache_len={cache_len}, "
         f"sliding_window={sliding_window}) PCC too low: {pcc_msg}"
