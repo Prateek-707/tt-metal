@@ -3,26 +3,6 @@ name: "[Internal] tt-train - Run models and collect metrics"
 on:
   workflow_dispatch:
     inputs:
-      arch:
-        description: "Target architecture"
-        required: true
-        type: string
-      runner-label:
-        description: "Runner label (e.g. N300)"
-        required: true
-        type: string
-      docker-image:
-        description: "Harbor image path (under harbor.ci.tenstorrent.net/)"
-        required: true
-        type: string
-      build-artifact-name:
-        description: "Build artifact name to download"
-        required: true
-        type: string
-      wheel-artifact-name:
-        description: "Wheel artifact name to download"
-        required: true
-        type: string
       timeout:
         description: "Job timeout in minutes"
         required: false
