@@ -39,8 +39,8 @@ namespace tt::tt_metal::experimental {
  *
  * Two cleanup hooks ensure PinnedMemory never outlives its underlying memory
  * or its device:
- *  - HostStorage::~HostStorage() calls release(buffer) to remove all entries
- *    associated with the destroyed host buffers.
+ *  - HostBuffer pins release entries associated with their host address before
+ *    the last pin releases the underlying host memory.
  *  - MeshDevice::~MeshDevice() calls release_for_device(mmio_ids) to remove
  *    all entries associated with the closing device.
  *
@@ -75,11 +75,13 @@ public:
     /**
      * @brief Release all cache entries whose host address matches a shard
      *        in the given DistributedHostBuffer.
-     *
-     * Called from HostStorage::~HostStorage() to ensure cached PinnedMemory
-     * objects do not outlive the host memory they pin.
      */
     void release(const DistributedHostBuffer& buffer);
+
+    /**
+     * @brief Release all cache entries whose host address matches `host_address`.
+     */
+    void release(const void* host_address);
 
     /**
      * @brief Release all cache entries associated with the given MeshDevice.
@@ -117,6 +119,9 @@ private:
 
     // Erase the entry pointed to by `it` from both lru_entries_ and address_map_.
     void erase_entry(std::list<CacheEntry>::iterator it);
+
+    // Erase all entries for `host_address`. Caller must hold mutex_.
+    void release_locked(const void* host_address);
 
     // Evict oldest unreferenced entries until adding `incoming_size_bytes` keeps the cache under its limit.
     bool evict_oldest_until_within_limit(size_t incoming_size_bytes);

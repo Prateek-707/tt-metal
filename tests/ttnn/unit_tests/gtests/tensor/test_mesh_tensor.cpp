@@ -612,19 +612,6 @@ HostTensor make_full_coverage_aligned_host_tensor(
     return HostTensor(std::move(dhb), spec, topology);
 }
 
-class ScopedPinnedMemoryCacheRelease {
-public:
-    explicit ScopedPinnedMemoryCacheRelease(const DistributedHostBuffer& buffer) : buffer_(&buffer) {}
-
-    ~ScopedPinnedMemoryCacheRelease() { tt::tt_metal::experimental::PinnedMemoryCache::instance().release(*buffer_); }
-
-    ScopedPinnedMemoryCacheRelease(const ScopedPinnedMemoryCacheRelease&) = delete;
-    ScopedPinnedMemoryCacheRelease& operator=(const ScopedPinnedMemoryCacheRelease&) = delete;
-
-private:
-    const DistributedHostBuffer* buffer_;
-};
-
 // Helper: create a HostTensor with a single shard at [0,0].
 HostTensor make_single_shard_host_tensor(const ttnn::Shape& shape, uint32_t fill) {
     auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
@@ -818,7 +805,6 @@ TEST_F(MeshTensorTest, UniformCopyToDevice_ReusesPinnedMemoryCacheEntries) {
     std::vector<uint32_t> shard_fills(shard_count);
     std::iota(shard_fills.begin(), shard_fills.end(), 1u);
     auto host_tensor = make_full_coverage_aligned_host_tensor(shape, mesh_device_->shape(), shard_fills);
-    ScopedPinnedMemoryCacheRelease cleanup(host_tensor.buffer());
 
     auto& cq = mesh_device_->mesh_command_queue();
     auto spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
@@ -844,6 +830,45 @@ TEST_F(MeshTensorTest, UniformCopyToDevice_ReusesPinnedMemoryCacheEntries) {
 
     EXPECT_EQ(cache.num_entries(), entries_before + shard_count);
     EXPECT_FALSE(first_weak.expired());
+}
+
+TEST_F(MeshTensorTest, HostTensorCopyKeepsPinnedMemoryCacheEntriesUntilLastPinRelease) {
+    auto& cache = tt::tt_metal::experimental::PinnedMemoryCache::instance();
+    const auto pinning_params = tt::tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_);
+    if (!pinning_params.can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+        return;
+    }
+
+    const size_t shard_count = mesh_device_->shape().mesh_size();
+    if (static_cast<size_t>(pinning_params.max_pins) < shard_count) {
+        GTEST_SKIP() << "Requires enough pin slots to keep one cache entry per tensor shard";
+        return;
+    }
+
+    const ttnn::Shape shape{1, 1, 32, 32};
+    std::vector<uint32_t> shard_fills(shard_count);
+    std::iota(shard_fills.begin(), shard_fills.end(), 1u);
+
+    const size_t entries_before = cache.num_entries();
+    std::unique_ptr<HostTensor> copied_host_tensor;
+    {
+        auto host_tensor = make_full_coverage_aligned_host_tensor(shape, mesh_device_->shape(), shard_fills);
+        for (const auto& coord : distributed::MeshCoordinateRange(mesh_device_->shape())) {
+            auto shard = host_tensor.buffer().get_shard(coord);
+            ASSERT_TRUE(shard.has_value());
+            auto coord_range = distributed::MeshCoordinateRangeSet(distributed::MeshCoordinateRange(coord, coord));
+            auto pinned = cache.try_pin(*mesh_device_, coord_range, *shard, /*map_to_noc=*/true);
+            ASSERT_TRUE(pinned);
+            pinned.reset();
+        }
+        ASSERT_EQ(cache.num_entries(), entries_before + shard_count);
+        copied_host_tensor = std::make_unique<HostTensor>(host_tensor);
+    }
+
+    EXPECT_EQ(cache.num_entries(), entries_before + shard_count);
+    copied_host_tensor.reset();
+    EXPECT_EQ(cache.num_entries(), entries_before);
 }
 
 TEST_F(MeshTensorTest, UniformCopyToHost_ReusesPinnedMemoryCacheEntries) {
@@ -874,7 +899,6 @@ TEST_F(MeshTensorTest, UniformCopyToHost_ReusesPinnedMemoryCacheEntries) {
         result_dhb.emplace_shard(coord, [&]() { return tensor_impl::allocate_host_buffer(spec); });
     }
     HostTensor result(std::move(result_dhb), spec, TensorTopology{});
-    ScopedPinnedMemoryCacheRelease cleanup(result.buffer());
 
     const size_t entries_before = cache.num_entries();
     enqueue_read_tensor(cq, device_tensor, result);

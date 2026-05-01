@@ -3,34 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/experimental/tensor/host_tensor.hpp>
-#include "distributed/pinned_memory_cache.hpp"
 
 namespace tt::tt_metal {
-
-// Ref-counted wrapper: PinnedMemoryCache entries are released only when
-// the last HostTensorImpl sharing a buffer is destroyed.
-struct SharedDistributedHostBuffer {
-    DistributedHostBuffer buffer;
-
-    explicit SharedDistributedHostBuffer(DistributedHostBuffer buf) : buffer(std::move(buf)) {}
-
-    ~SharedDistributedHostBuffer() { experimental::PinnedMemoryCache::instance().release(buffer); }
-
-    SharedDistributedHostBuffer(const SharedDistributedHostBuffer&) = delete;
-    SharedDistributedHostBuffer& operator=(const SharedDistributedHostBuffer&) = delete;
-};
 
 class HostTensorImpl {
 public:
     HostTensorImpl(DistributedHostBuffer buffer, TensorSpec spec, TensorTopology topology) :
-        shared_buffer_(std::make_shared<SharedDistributedHostBuffer>(std::move(buffer))),
-        spec_(std::move(spec)),
-        topology_(std::move(topology)) {}
-
-    // Share the buffer (incrementing refcount) but use different spec/topology.
-    HostTensorImpl(
-        std::shared_ptr<SharedDistributedHostBuffer> shared_buffer, TensorSpec spec, TensorTopology topology) :
-        shared_buffer_(std::move(shared_buffer)), spec_(std::move(spec)), topology_(std::move(topology)) {}
+        buffer_(std::move(buffer)), spec_(std::move(spec)), topology_(std::move(topology)) {}
 
     HostTensorImpl(const HostTensorImpl& other) = default;
     HostTensorImpl(HostTensorImpl&& other) noexcept = default;
@@ -38,15 +17,14 @@ public:
     HostTensorImpl& operator=(HostTensorImpl&& other) noexcept = default;
     ~HostTensorImpl() = default;
 
-    const DistributedHostBuffer& buffer() const& { return shared_buffer_->buffer; }
-    DistributedHostBuffer& buffer() & { return shared_buffer_->buffer; }
-    const std::shared_ptr<SharedDistributedHostBuffer>& shared_buffer() const { return shared_buffer_; }
+    const DistributedHostBuffer& buffer() const& { return buffer_; }
+    DistributedHostBuffer& buffer() & { return buffer_; }
     const TensorSpec& spec() const { return spec_; }
     const TensorTopology& topology() const { return topology_; }
     void update_topology(TensorTopology topology) { topology_ = std::move(topology); }
 
 private:
-    std::shared_ptr<SharedDistributedHostBuffer> shared_buffer_;
+    DistributedHostBuffer buffer_;
     TensorSpec spec_;
     TensorTopology topology_;
 };
@@ -74,13 +52,13 @@ HostTensor::HostTensor(HostBuffer buffer, TensorSpec spec, TensorTopology topolo
 
 HostTensor::HostTensor(HostTensor&& other, TensorSpec spec, TensorTopology topology) {
     TT_FATAL(other.impl != nullptr, "Cannot move from a default-constructed or moved-from HostTensor.");
-    impl = std::make_unique<HostTensorImpl>(other.impl->shared_buffer(), std::move(spec), std::move(topology));
+    impl = std::make_unique<HostTensorImpl>(std::move(other.impl->buffer()), std::move(spec), std::move(topology));
     other.impl.reset();
 }
 
 HostTensor::HostTensor(const HostTensor& other, TensorSpec spec, TensorTopology topology) {
     TT_FATAL(other.impl != nullptr, "Cannot copy from a default-constructed or moved-from HostTensor.");
-    impl = std::make_unique<HostTensorImpl>(other.impl->shared_buffer(), std::move(spec), std::move(topology));
+    impl = std::make_unique<HostTensorImpl>(other.impl->buffer(), std::move(spec), std::move(topology));
 }
 
 HostTensor::HostTensor(const HostTensor& other) :

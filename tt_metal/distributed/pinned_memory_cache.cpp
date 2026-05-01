@@ -66,6 +66,16 @@ void PinnedMemoryCache::erase_entry(std::list<CacheEntry>::iterator it) {
     lru_entries_.erase(it);
 }
 
+void PinnedMemoryCache::release_locked(const void* host_address) {
+    auto [range_begin, range_end] = address_map_.equal_range(host_address);
+    for (auto map_it = range_begin; map_it != range_end;) {
+        auto list_it = map_it->second;
+        auto next_map_it = std::next(map_it);
+        erase_entry(list_it);
+        map_it = next_map_it;
+    }
+}
+
 bool PinnedMemoryCache::evict_oldest_entry() {
     for (auto it = lru_entries_.begin(); it != lru_entries_.end(); ++it) {
         if (it->pinned_memory.use_count() > 1) {
@@ -242,14 +252,13 @@ void PinnedMemoryCache::release(const DistributedHostBuffer& buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
     buffer.apply([this](const HostBuffer& shard) {
         const void* addr = static_cast<const void*>(shard.view_bytes().data());
-        auto [range_begin, range_end] = address_map_.equal_range(addr);
-        for (auto map_it = range_begin; map_it != range_end;) {
-            auto list_it = map_it->second;
-            auto next_map_it = std::next(map_it);
-            erase_entry(list_it);
-            map_it = next_map_it;
-        }
+        release_locked(addr);
     });
+}
+
+void PinnedMemoryCache::release(const void* host_address) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    release_locked(host_address);
 }
 
 void PinnedMemoryCache::release_for_device(distributed::MeshDevice& mesh_device) {
