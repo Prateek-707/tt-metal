@@ -95,6 +95,84 @@ run_t3000_ttfabric_tests() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# T3K topology check — two independent implementations for comparison/testing.
+#
+# Background: the original check used:
+#   python3 -c "import ttnn; print(ttnn.GetNumAvailableDevices())"
+# which opens a full UMD Cluster, calls deassert_risc_resets() on all 44
+# ETH channels (MMIO + non-MMIO) loading base-UMD firmware (0x49706550
+# sentinel), then Python exits WITHOUT calling Cluster::close_device().
+# The 44 ETH channels are left in stale base-UMD firmware state, which
+# contaminates subsequent t3k_ttnn_tests runs (FIX AY relay re-sync fails,
+# FIX QW skips all hardware tests, repeated resets destabilise Device 0).
+#
+# METHOD 1: clean open/close via tt_umd.Cluster + explicit close_device()
+#   Opens a UMD Cluster (same firmware load as before), queries chip count,
+#   then calls Cluster.close_device() which tears down MMIO and remote chips
+#   in order — leaving ETH channels clean.  Returns the full 8-chip count
+#   (MMIO + ETH-visible non-MMIO) so the existing ">= 8" threshold applies.
+#   Requires: tt_umd Python module (built with TT_UMD_BUILD_PYTHON=ON and
+#   the close_device binding added to nanobind/py_api_cluster.cpp).
+#
+# METHOD 2: direct PCIe register read via sysfs — no UMD cluster opened
+#   Reads /sys/bus/pci/drivers/tenstorrent/<bdf>/device to check PCI device_id.
+#   WH_B0 device_id is 0x401e.  Only MMIO-visible chips appear in sysfs (4
+#   on a healthy T3K), so the check threshold is ">= 4" (not 8).  ETH
+#   channels are NEVER touched — zero contamination risk.
+#   Requires: Linux sysfs (always available, no Python, no UMD).
+#
+# run_t3000_ttnn_tests() uses METHOD 1 when tt_umd is importable (full 8-chip
+# verification including ETH connectivity), otherwise falls back to METHOD 2
+# (MMIO-only check — still catches missing N300 boards and dead PCIe lanes).
+# ---------------------------------------------------------------------------
+
+# Return the total number of WH_B0 chips via UMD Cluster clean open/close.
+# Calls Cluster.close_device() explicitly so ETH channels are torn down
+# before Python exits — prevents base-UMD firmware contamination.
+# Prints an integer to stdout; exits non-zero on failure.
+t3k_count_via_umd() {
+  python3 -u - 2>/dev/null <<'PYEOF'
+import sys
+try:
+    import tt_umd
+except ImportError:
+    # tt_umd not available in this environment — caller should fall back to
+    # t3k_count_via_pcie().
+    sys.exit(2)
+
+try:
+    cluster = tt_umd.Cluster()
+    n = len(cluster.get_target_device_ids())
+    # Explicitly close all devices so ETH channels are torn down cleanly.
+    # Without this, Cluster::~Cluster() leaves all ETH channels loaded with
+    # base-UMD firmware (0x49706550 sentinel), contaminating subsequent runs.
+    cluster.close_device()
+    print(n)
+except Exception as e:
+    print(f"tt_umd.Cluster error: {e}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+}
+
+# Return the number of Wormhole B0 chips visible via sysfs (MMIO only, no UMD).
+# Reads /sys/bus/pci/drivers/tenstorrent/<bdf>/device — the PCI device_id file
+# that the kernel populates without any userspace driver involvement.
+# WH_B0 PCIe device_id is 0x401e.  On a healthy T3K this returns 4 (the four
+# MMIO-capable N300 chips).  Non-MMIO chips (4-7) are not PCIe-visible and
+# will not appear here — use t3k_count_via_umd() for a full 8-chip count.
+t3k_count_via_pcie() {
+  local WH_B0_DEVICE_ID="0x401e"
+  local count=0
+  local dev_file chip_device_id
+  for dev_file in /sys/bus/pci/drivers/tenstorrent/*/device; do
+    [[ -f "$dev_file" ]] || continue
+    chip_device_id=$(cat "$dev_file" 2>/dev/null || true)
+    [[ "$chip_device_id" == "$WH_B0_DEVICE_ID" ]] && (( count++ )) || true
+  done
+  echo "$count"
+}
+
 run_t3000_ttnn_tests() {
   # Reset hardware state from any prior hung job.
   # Guard with timeout: tt-smi -r can itself hang indefinitely when hardware
@@ -109,30 +187,45 @@ run_t3000_ttnn_tests() {
   # CI then appears green even though every T3K-specific test was skipped.
   # This pre-check catches the degraded state before any test runs so CI reports a
   # real failure and the on-call engineer knows hardware needs attention.
-  local n_chips raw_output
-  # Use 2>/dev/null to discard UMD C++ stderr log messages.
-  # On some runners, ttnn Python bindings also emit UMD log lines to STDOUT (via
-  # loguru Python→C++ bridge). Filter those out with grep to get only the numeric
-  # device count printed by the Python script itself.
-  # Python crashes produce non-zero exit → raw_output stays empty → n_chips="ERROR".
-  # -u: unbuffered stdout so print(8) flushes immediately even if process aborts during teardown.
-  # tr -d '\r': UMD loguru on some runners emits CRLF; grep '^[0-9]+$' fails on '8\r'.
-  raw_output=$(python3 -u -c "import ttnn; print(ttnn.GetNumAvailableDevices())" 2>/dev/null)
+  #
+  # Use METHOD 1 (UMD clean open/close) when tt_umd is available: verifies full
+  # 8-chip topology including ETH connectivity to non-MMIO chips, and tears down
+  # cleanly so ETH channels are not left in base-UMD firmware state.
+  # Fall back to METHOD 2 (PCIe sysfs) otherwise: 4-chip MMIO-only check, no UMD.
+  # Capture exit code from t3k_count_via_umd without triggering set -e.
+  # Pattern: cmd && rc=0 || rc=$?  —  safe under set -eo pipefail because the
+  # compound is a list (not a simple command), so -e does not apply to it.
+  local n_chips raw_output umd_rc method_used min_chips
+  raw_output=$(t3k_count_via_umd 2>/dev/null) && umd_rc=0 || umd_rc=$?
+  if [[ $umd_rc -eq 0 ]]; then
+    # METHOD 1 succeeded — full 8-chip ETH topology check.
+    method_used="umd-clean-open-close"
+    min_chips=8
+  elif [[ $umd_rc -eq 2 ]]; then
+    # METHOD 1 unavailable (tt_umd not importable) — fall back to METHOD 2.
+    echo "LOG_METAL: tt_umd not available — falling back to PCIe sysfs topology check (MMIO chips only)." >&2
+    raw_output=$(t3k_count_via_pcie)
+    method_used="pcie-sysfs"
+    min_chips=4
+  else
+    echo "LOG_METAL: ERROR — T3K topology check (METHOD 1) failed unexpectedly." >&2
+    exit 1
+  fi
   n_chips=$(echo "$raw_output" | tr -d '\r' | grep -E '^[0-9]+$' | tail -1)
   if [[ -z "$n_chips" ]]; then
     n_chips="ERROR"
   fi
   if ! [[ "$n_chips" =~ ^[0-9]+$ ]]; then
-    echo "LOG_METAL: ERROR — T3K topology check failed to query device count (python output: ${raw_output})" >&2
+    echo "LOG_METAL: ERROR — T3K topology check (${method_used}) failed to parse chip count (output: ${raw_output})" >&2
     exit 1
   fi
-  if [[ "$n_chips" -lt 8 ]]; then
-    echo "LOG_METAL: ERROR — T3K topology check FAILED: only ${n_chips}/8 chips visible." >&2
+  if [[ "$n_chips" -lt "$min_chips" ]]; then
+    echo "LOG_METAL: ERROR — T3K topology check FAILED [${method_used}]: only ${n_chips}/${min_chips} chips visible." >&2
     echo "LOG_METAL: Hardware is degraded (N300 host-side failure or missing chips)." >&2
     echo "LOG_METAL: T3K tests would silently SKIP rather than run — failing fast." >&2
     exit 1
   fi
-  echo "LOG_METAL: T3K topology OK — ${n_chips}/8 chips visible."
+  echo "LOG_METAL: T3K topology OK [${method_used}] — ${n_chips}/${min_chips} chips visible."
 
   # Per-test-failure hardware reset hook.
   # Call immediately after each test line: `cmd; record_test`
